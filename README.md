@@ -77,7 +77,10 @@ Node::cluster(my_addr, vec![
   construction, for both nodes and clients.
 - **Membership changes at runtime**, one server at a time (thesis 4.1).
   `Node::join(addr, via)` adds a node: it catches up as a non-voting learner,
-  then becomes a voter, so a slow joiner never stalls commits.
+  then becomes a voter, so a slow joiner never stalls commits. Who may join:
+  the names in `Node::allow` if set, otherwise only certificates in this
+  node's own domain (its tailnet, `*.<tailnet>.ts.net`), so a stranger with
+  some other publicly trusted certificate cannot make itself a voter.
   `Running::remove(addr)` takes one out; a removed leader hands over. The
   peer list given to `Node::cluster` is used once, on first start; after that
   membership lives in the replicated log.
@@ -85,14 +88,18 @@ Node::cluster(my_addr, vec![
   `tailscale status` and return verified peers, ready for `Node::cluster`,
   `Node::join` or `Client::any`.
 - **Client allowlist.** `Node::allow([...names])` admits only clients whose
-  verified certificate carries one of those names. Members always pass.
+  verified certificate carries one of those names; a client presents its
+  certificate with `Client::verified(..).with_tls("me.crt", "me.key")`.
+  Members always pass.
 - **Any node serves clients.** Followers forward writes to the leader and ask it
   for a read index, so a client never needs to know who leads.
 - **Durability.** The Raft log is a checksummed append-only file, fsynced with
   group commit before any acknowledgement; a torn tail is cut on restart.
   `(term, vote)` is written atomically (temp file, fsync, rename, fsync dir).
   Maps are snapshotted the same way. A disk error stops the node from voting or
-  acknowledging anything, rather than lying.
+  acknowledging anything, rather than lying, and ends the watches on it so
+  clients move to another node. An unreadable `(term, vote)` or snapshot
+  file stops the node from starting rather than letting it vote twice.
 - **Rejoining.** A node that was down, or partitioned, is repaired by the leader
   from where its log diverges; maps catch up on the next pull.
 - **Compaction.** Every 10 000 entries (`Node::snapshot_every`) a node
@@ -110,7 +117,7 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings as
 errors, the full suite and 500 chaos seeds on every push.
 
 ```text
-cargo test                     18 unit + 49 integration tests, ~20 s
+cargo test                     27 unit + 51 integration tests, ~20 s
 CHAOS_SEEDS=500 cargo test --release --lib chaos
 MYCELIUM_TEST_ADDR=<ip>:<port>=<cert-name> cargo test --release -- --ignored   # 2 cross-machine
 ```
@@ -217,6 +224,8 @@ lost-packet count and RTT.
   one's.
 - **Map watches coalesce**: a watcher sees the latest value per key, not every
   intermediate one.
+- **Map names** are 1 to 125 bytes (`MAX_MAP_NAME`): each map is saved in a
+  file named after it.
 
 ## Layout
 

@@ -10,6 +10,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
+/// Longest map name, in bytes. A map is saved under its name in hex, plus
+/// `.tmp` while it is written; 125 bytes is the most that fits the usual
+/// 255-byte limit on a file name.
+pub const MAX_MAP_NAME: usize = 125;
+
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err("a map needs a name".into());
+    }
+    if name.len() > MAX_MAP_NAME {
+        return Err(format!("map name of {} bytes exceeds {MAX_MAP_NAME}", name.len()).into());
+    }
+    Ok(())
+}
+
 pub(crate) struct Maps {
     inner: Mutex<Inner>,
     dir: Option<PathBuf>,
@@ -26,8 +41,11 @@ struct Inner {
 }
 
 impl Inner {
+    /// The map called `name`, created if new. Every way a map comes into
+    /// being passes here, so a name that could not be saved never gets in.
     fn doc(&mut self, name: &str) -> Result<&LoroDoc> {
         if !self.docs.contains_key(name) {
+            check_name(name)?;
             let d = LoroDoc::new();
             d.set_peer_id(self.peer)?;
             self.docs.insert(name.to_string(), d);
@@ -210,45 +228,56 @@ impl Maps {
         Ok(())
     }
 
-    /// Changes as (map name, keys) after importing a pull response.
+    /// Changes as (map name, keys) after importing a pull response. A map
+    /// that does not import (say, a name this node refuses) is skipped, not
+    /// allowed to hold back the others.
     pub fn import_all(&self, body: &[u8]) -> Result<Vec<(String, Vec<String>)>> {
         let mut b = Blobs::new(body);
         let mut out = Vec::new();
         while !b.is_empty() {
             let name = b.text()?;
-            let keys = self.import(&name, b.take()?)?;
-            out.push((name, keys));
+            if let Ok(keys) = self.import(&name, b.take()?) {
+                out.push((name, keys));
+            }
         }
         Ok(out)
     }
 
-    /// Snapshot every changed map to disk.
+    /// Snapshot every changed map to disk. Returns the maps that could not
+    /// be written; they stay dirty for the next flush, and the rest are saved
+    /// regardless.
     // ponytail: whole-document snapshots; switch to appending updates if maps
     // grow past a few megabytes.
-    pub fn flush(&self) -> Result<()> {
+    pub fn flush(&self) -> Vec<(String, std::io::Error)> {
         let Some(dir) = &self.dir else {
-            return Ok(());
+            return Vec::new();
         };
         let _one = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
+        let mut failed = Vec::new();
         let snaps: Vec<(String, Vec<u8>)> = {
             let mut g = self.lock();
             let names: Vec<String> = g.dirty.drain().collect();
             let mut out = Vec::new();
             for n in names {
-                if let Some(d) = g.docs.get(&n) {
-                    out.push((n.clone(), d.export(ExportMode::Snapshot)?));
+                let Some(d) = g.docs.get(&n) else { continue };
+                match d.export(ExportMode::Snapshot) {
+                    Ok(snap) => out.push((n, snap)),
+                    Err(e) => failed.push((n, std::io::Error::other(e.to_string()))),
                 }
             }
             out
         };
-        for (i, (name, snap)) in snaps.iter().enumerate() {
-            if let Err(e) = write_atomic(dir, &hex(name.as_bytes()), snap) {
-                let mut g = self.lock();
-                g.dirty.extend(snaps[i..].iter().map(|(n, _)| n.clone()));
-                return Err(e.into());
+        for (name, snap) in snaps {
+            if let Err(e) = write_atomic(dir, &hex(name.as_bytes()), &snap) {
+                failed.push((name, e));
             }
         }
-        Ok(())
+        if !failed.is_empty() {
+            self.lock()
+                .dirty
+                .extend(failed.iter().map(|(n, _)| n.clone()));
+        }
+        failed
     }
 }
 
@@ -289,6 +318,52 @@ mod tests {
     }
 
     #[test]
+    fn names_that_cannot_be_saved_are_refused_everywhere() {
+        let a = Maps::memory();
+        assert!(a.set("", "k", b"v".to_vec()).is_err());
+        assert!(a
+            .set(&"n".repeat(MAX_MAP_NAME + 1), "k", b"v".to_vec())
+            .is_err());
+        assert!(a.set(&"n".repeat(MAX_MAP_NAME), "k", b"v".to_vec()).is_ok());
+
+        // A peer that does not check (an older version) cannot push one in,
+        // and the good maps in the same pull still arrive.
+        let up = Maps::memory().set("fine", "k", b"v".to_vec()).unwrap();
+        let long = "n".repeat(MAX_MAP_NAME + 1);
+        assert!(a.import(&long, &up).is_err());
+        let pull = parts(&[long.as_bytes(), &up, b"fine", &up]);
+        let got = a.import_all(&pull).unwrap();
+        assert_eq!(got, vec![("fine".to_string(), vec!["k".to_string()])]);
+    }
+
+    #[test]
+    fn one_map_failing_to_save_does_not_hold_back_the_rest() {
+        let dir = std::env::temp_dir().join(format!("mycelium-maps-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Maps::open(dir.clone()).unwrap();
+        a.set("good", "k", b"v".to_vec()).unwrap();
+        // Bypass the name check, as a map from before it existed would.
+        {
+            let mut g = a.lock();
+            let long = "n".repeat(200);
+            let d = LoroDoc::new();
+            d.get_map("m")
+                .insert("k", LoroValue::from(vec![1u8]))
+                .unwrap();
+            g.docs.insert(long.clone(), d);
+            g.dirty.insert(long);
+        }
+        let failed = a.flush();
+        assert_eq!(failed.len(), 1, "only the unsavable map fails");
+        assert!(a.flush().len() == 1, "and it is retried, not dropped");
+        a.set("good", "k2", b"v".to_vec()).unwrap();
+        assert!(a.flush().iter().all(|(n, _)| n != "good"));
+        drop(a);
+        let a = Maps::open(dir).unwrap();
+        assert_eq!(a.entries("good").len(), 2, "the good map was saved");
+    }
+
+    #[test]
     fn removes_replicate_and_snapshots_reload() {
         let dir = std::env::temp_dir().join(format!("mycelium-maps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -300,7 +375,7 @@ mod tests {
         b.import("m", &up).unwrap();
         a.set("m", "kept", b"2".to_vec()).unwrap();
         assert_eq!(b.get("m", "gone"), None, "the remove reached b");
-        a.flush().unwrap();
+        assert!(a.flush().is_empty());
         drop(a);
         let a = Maps::open(dir).unwrap();
         assert_eq!(a.entries("m"), vec![("kept".to_string(), b"2".to_vec())]);

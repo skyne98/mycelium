@@ -10,7 +10,7 @@ use crate::raft::{
     VoteResp,
 };
 use crate::transport::{self, parts, Blobs, Identity};
-use crate::wal::{self, Snapshot, Wal};
+use crate::wal::{Snapshot, Wal};
 use crate::{Peer, Result};
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
@@ -356,6 +356,12 @@ impl Shared {
 
     fn stopped(&self) -> bool {
         *self.stop.borrow()
+    }
+
+    /// Shut down, or stopped by a disk error: either way this node will
+    /// commit and apply nothing more, so a watch here would wait forever.
+    fn finished(&self) -> bool {
+        self.stopped() || self.core().io_error.is_some()
     }
 
     pub fn is_leader(&self) -> bool {
@@ -754,6 +760,8 @@ impl Shared {
 
     /// Committed entries of `name` from `next`, waiting when caught up.
     /// Returns where the batch starts: later than `next` if entries were trimmed.
+    /// None once the node is finished and the caller has everything it applied:
+    /// a remote watcher then moves to another node and resumes there.
     async fn batch(
         &self,
         name: &str,
@@ -765,7 +773,7 @@ impl Shared {
             if !b.is_empty() {
                 return Some((start, b));
             }
-            if self.stopped() || rx.changed().await.is_err() {
+            if self.finished() || rx.changed().await.is_err() {
                 return None;
             }
         }
@@ -989,9 +997,14 @@ impl Shared {
             });
         }
         let s = self.clone();
-        tokio::task::spawn_blocking(move || s.maps.flush())
+        let failed = tokio::task::spawn_blocking(move || s.maps.flush())
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        // Another map failing to save is not this write's problem.
+        match failed.into_iter().find(|(n, _)| n == name) {
+            Some((_, e)) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     /// Anti-entropy: pull whatever a push missed, and snapshot to disk.
@@ -1015,7 +1028,11 @@ impl Shared {
                 }
             }
             let s = self.clone();
-            let _ = tokio::task::spawn_blocking(move || s.maps.flush()).await;
+            if let Ok(failed) = tokio::task::spawn_blocking(move || s.maps.flush()).await {
+                for (name, e) in failed {
+                    trace!("{} could not save map {name:?}: {e}", self.me);
+                }
+            }
         }
     }
 
@@ -1516,16 +1533,28 @@ impl Shared {
                 index: 0,
             });
         };
+        // A retry, or a leader with stale progress: this node is already past
+        // it, and writing it would put an older snapshot on disk.
+        let file = {
+            let c = self.core();
+            if chunk.index <= c.commit {
+                return Ok(AppendResp {
+                    term: c.term,
+                    ok: true,
+                    index: chunk.index,
+                });
+            }
+            c.snapshot_file()
+        };
         let machine = Machine::decode(&data)?;
         let snap = Arc::new(Snapshot {
             index: chunk.index,
             term: chunk.snap_term,
             data,
         });
-        let dir = self.core().snapshot_dir();
-        if let Some(dir) = dir {
+        if let Some(file) = file {
             let s = snap.clone();
-            tokio::task::spawn_blocking(move || wal::write_snapshot(&dir, &s))
+            tokio::task::spawn_blocking(move || file.write(&s))
                 .await
                 .map_err(|e| e.to_string())??;
         }
@@ -1580,24 +1609,30 @@ impl Shared {
             let Some(job) = self.core().snapshot_job() else {
                 continue;
             };
-            let dir = self.core().snapshot_dir();
+            let file = self.core().snapshot_file();
             let written = tokio::task::spawn_blocking(move || {
                 let snap = job.encode();
-                if let Some(dir) = dir {
-                    wal::write_snapshot(&dir, &snap)?;
+                if let Some(file) = file {
+                    // Skipped only when a newer snapshot arrived from the
+                    // leader meanwhile; `compact` then finds nothing to cut.
+                    file.write(&snap)?;
                 }
                 Ok::<_, std::io::Error>((Arc::new(snap), job.config()))
             })
             .await;
-            let mut c = self.core();
-            match written {
-                Ok(Ok((snap, config))) => {
-                    trace!("{} snapshot at {}", self.me, snap.index);
-                    c.compact(snap, config);
+            {
+                let mut c = self.core();
+                match written {
+                    Ok(Ok((snap, config))) => {
+                        trace!("{} snapshot at {}", self.me, snap.index);
+                        c.compact(snap, config);
+                    }
+                    Ok(Err(e)) => c.snapshot_failed(e.to_string()),
+                    Err(e) => c.snapshot_failed(e.to_string()),
                 }
-                Ok(Err(e)) => c.snapshot_failed(e.to_string()),
-                Err(e) => c.snapshot_failed(e.to_string()),
             }
+            // A failure stops the node: wake whatever waits on it.
+            self.bump();
         }
     }
 
@@ -1818,7 +1853,7 @@ impl Shared {
         match role {
             APPEND => {
                 let ephemeral = b.take()? == [1];
-                let rest = &body[4 + 1..];
+                let rest = b.rest();
                 if ephemeral {
                     let mut r = Blobs::new(rest);
                     let name = r.text()?;
@@ -1979,7 +2014,8 @@ impl Shared {
             if !conn_names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                 return Err("join does not match the caller's certificate".into());
             }
-            if !self.allowed(&Caller::Client(Some(conn_names.to_vec()))) {
+            let own = self.identity.as_ref().and_then(|i| i.name());
+            if !may_join(own.as_deref(), self.allow.as_deref(), conn_names) {
                 return Err("this node's certificate is not allowed to join".into());
             }
         }
@@ -1993,5 +2029,105 @@ impl Shared {
         })?;
         self.admit(m, false).await?;
         Ok(encode_members(&self.members()))
+    }
+}
+
+/// May a node whose certificate carries `names` join? With an allowlist, only
+/// the names on it. Without one, only names in this node's own domain: on a
+/// tailnet, `<machine>.<tailnet>.ts.net`, so the tailnet's own machines. A
+/// stranger holding some other publicly trusted certificate cannot make
+/// itself a voter.
+fn may_join(own: Option<&str>, allow: Option<&[String]>, names: &[String]) -> bool {
+    if let Some(allow) = allow {
+        return names
+            .iter()
+            .any(|n| allow.iter().any(|a| a.eq_ignore_ascii_case(n)));
+    }
+    // The domain is what follows the first label, and must itself have two
+    // labels or more, so `host.example` never trusts all of `.example`.
+    let Some(domain) = own
+        .and_then(|n| n.split_once('.'))
+        .map(|(_, d)| d.to_ascii_lowercase())
+        .filter(|d| d.contains('.'))
+    else {
+        return false;
+    };
+    let suffix = format!(".{domain}");
+    names
+        .iter()
+        .any(|n| n.to_ascii_lowercase().ends_with(&suffix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn only_this_tailnet_joins_without_an_allowlist() {
+        let own = Some("fox-workstation.tail1234.ts.net");
+        assert!(may_join(own, None, &names(&["fox-laptop.tail1234.ts.net"])));
+        assert!(may_join(own, None, &names(&["VPS.Tail1234.TS.net"])));
+        assert!(!may_join(own, None, &names(&["evil.example.com"])));
+        assert!(!may_join(own, None, &names(&["laptop.other.ts.net"])));
+        assert!(!may_join(own, None, &names(&["tail1234.ts.net.evil.com"])));
+        assert!(!may_join(own, None, &[]));
+        // No usable domain of its own: nobody joins without an allowlist.
+        assert!(!may_join(Some("host.local"), None, &names(&["x.local"])));
+        assert!(!may_join(None, None, &names(&["x.tail1234.ts.net"])));
+    }
+
+    #[tokio::test]
+    async fn watches_end_when_the_disk_fails() {
+        let s = Shared::memory();
+        let body = raft::append_body("x", 0, 0, raft::Retention::default(), &[b"one"]);
+        tokio::time::timeout(Duration::from_secs(5), s.append(body, false))
+            .await
+            .expect("elected")
+            .unwrap();
+        let mut rx = s.follow("x".into(), 0);
+        async fn next(
+            rx: &mut mpsc::Receiver<(u64, Bytes)>,
+        ) -> std::result::Result<Option<(u64, Bytes)>, tokio::time::error::Elapsed> {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+        }
+        assert_eq!(
+            next(&mut rx).await.unwrap().unwrap().0,
+            0,
+            "applied entries first"
+        );
+        assert!(next(&mut rx).await.is_err(), "then it waits");
+
+        s.core().stop("disk write failed: test".into());
+        s.bump();
+        assert_eq!(
+            next(&mut rx).await,
+            Ok(None),
+            "and ends, so clients move on"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_appends_are_refused_not_a_panic() {
+        let s = Shared::memory();
+        for body in [vec![0, 0, 0, 0], vec![0, 0, 0, 1], vec![0, 0, 0, 2, 1]] {
+            let out = s.dispatch(Caller::Client(None), APPEND, body.clone()).await;
+            assert!(out.is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn an_allowlist_decides_alone() {
+        let own = Some("fox-workstation.tail1234.ts.net");
+        let allow = names(&["vps.example.com"]);
+        assert!(may_join(own, Some(&allow), &names(&["VPS.example.com"])));
+        assert!(!may_join(
+            own,
+            Some(&allow),
+            &names(&["fox-laptop.tail1234.ts.net"])
+        ));
     }
 }

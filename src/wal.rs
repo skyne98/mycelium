@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const LOG_MAGIC: &[u8; 8] = b"MYCLOG01";
 const SNAP_MAGIC: &[u8; 8] = b"MYCSNP01";
@@ -28,6 +28,31 @@ pub(crate) struct Wal {
     /// Bumped whenever the file is cut or replaced, so a sync that raced it
     /// is not trusted.
     pub generation: u64,
+    snapshots: Arc<SnapshotFile>,
+}
+
+/// The one way to write the snapshot file. A node writes snapshots from two
+/// places, its own compaction and a snapshot arriving from the leader; this
+/// takes them one at a time and never goes back to an older one, so the file
+/// never falls behind the log's base.
+pub(crate) struct SnapshotFile {
+    dir: PathBuf,
+    /// Index of the snapshot on disk; 0: none.
+    on_disk: Mutex<u64>,
+}
+
+impl SnapshotFile {
+    /// Ok(false): one at or past `s.index` is already on disk, so this one
+    /// was not written.
+    pub fn write(&self, s: &Snapshot) -> io::Result<bool> {
+        let mut at = self.on_disk.lock().unwrap_or_else(|e| e.into_inner());
+        if s.index <= *at {
+            return Ok(false);
+        }
+        write_snapshot(&self.dir, s)?;
+        *at = s.index;
+        Ok(true)
+    }
 }
 
 #[derive(Clone)]
@@ -110,8 +135,12 @@ impl Wal {
             file.set_len(at as u64)?;
             file.sync_all()?;
         }
-        let (term, vote) = read_state(&dir.join("state"));
+        let (term, vote) = read_state(&dir.join("state"))?;
         let snapshot = read_snapshot(dir)?;
+        let snapshots = Arc::new(SnapshotFile {
+            dir: dir.to_path_buf(),
+            on_disk: Mutex::new(snapshot.as_ref().map_or(0, |s| s.index)),
+        });
         Ok((
             Wal {
                 file: Arc::new(file),
@@ -120,6 +149,7 @@ impl Wal {
                 offsets,
                 end: at as u64,
                 generation: 0,
+                snapshots,
             },
             Loaded {
                 base,
@@ -183,8 +213,8 @@ impl Wal {
         self.file.clone()
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn snapshots(&self) -> Arc<SnapshotFile> {
+        self.snapshots.clone()
     }
 
     pub fn state_job(
@@ -197,14 +227,30 @@ impl Wal {
     }
 }
 
-fn read_state(path: &Path) -> (u64, Option<SocketAddr>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return (0, None);
+/// Missing means a node that never voted. Unreadable or damaged is an error:
+/// starting over at term 0 with no vote could let this node vote twice in a
+/// term it already voted in.
+fn read_state(path: &Path) -> io::Result<(u64, Option<SocketAddr>)> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, None)),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     };
+    let damaged = || io::Error::other(format!("{} is damaged", path.display()));
     let mut parts = text.split_whitespace();
-    let term = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
-    let vote = parts.next().and_then(|a| a.parse().ok());
-    (term, vote)
+    let term = parts
+        .next()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(damaged)?;
+    let vote = match parts.next() {
+        Some("-") => None,
+        Some(a) => Some(a.parse().map_err(|_| damaged())?),
+        None => return Err(damaged()),
+    };
+    if parts.next().is_some() {
+        return Err(damaged());
+    }
+    Ok((term, vote))
 }
 
 fn write_state(dir: &Path, term: u64, vote: Option<SocketAddr>) -> io::Result<()> {
@@ -385,5 +431,48 @@ mod tests {
             (s.index, s.term, s.data.as_slice()),
             (8, 1, &b"machine"[..])
         );
+    }
+
+    #[test]
+    fn a_damaged_or_unreadable_vote_stops_the_node_from_starting() {
+        let d = dir("state");
+        let (w, _) = Wal::open(&d).unwrap();
+        w.state_job(5, None)().unwrap();
+        drop(w);
+        assert_eq!(Wal::open(&d).unwrap().1.term, 5, "no vote is fine");
+
+        let state = d.join("state");
+        for bad in ["", "five -", "5", "5 not-an-address", "5 - extra"] {
+            std::fs::write(&state, bad).unwrap();
+            assert!(Wal::open(&d).is_err(), "{bad:?} must not read as term 0");
+        }
+        std::fs::remove_file(&state).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert!(Wal::open(&d).is_err(), "unreadable must not read as term 0");
+        std::fs::remove_dir(&state).unwrap();
+        assert_eq!(Wal::open(&d).unwrap().1.term, 0, "missing: never voted");
+    }
+
+    #[test]
+    fn the_snapshot_file_only_moves_forward() {
+        let d = dir("snapfile");
+        let (w, _) = Wal::open(&d).unwrap();
+        let snap = |index| Snapshot {
+            index,
+            term: 1,
+            data: index.to_be_bytes().to_vec(),
+        };
+        let f = w.snapshots();
+        assert!(f.write(&snap(10)).unwrap());
+        assert!(!f.write(&snap(7)).unwrap(), "an older one is not written");
+        assert!(!f.write(&snap(10)).unwrap());
+        assert_eq!(read_snapshot(&d).unwrap().unwrap().index, 10);
+        drop(w);
+
+        // After a restart it still knows what is on disk.
+        let (w, _) = Wal::open(&d).unwrap();
+        assert!(!w.snapshots().write(&snap(9)).unwrap());
+        assert!(w.snapshots().write(&snap(12)).unwrap());
+        assert_eq!(read_snapshot(&d).unwrap().unwrap().index, 12);
     }
 }

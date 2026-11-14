@@ -510,6 +510,33 @@ async fn concurrent_map_writers_do_not_error() {
     }
 }
 
+#[tokio::test]
+async fn a_map_name_that_cannot_be_saved_is_refused_and_harms_nothing() {
+    let dir = fresh_dir("map-names");
+    let running = mycelium::Node::bind(free_addr())
+        .with_data_dir(&dir)
+        .start()
+        .await
+        .unwrap();
+    let client = Mycelium::join(running.addr).await.unwrap();
+    for db in [running.handle(), client] {
+        let long = db.map::<String, u64>(&"n".repeat(mycelium::MAX_MAP_NAME + 1));
+        assert!(long.set(&"k".into(), &1).await.is_err());
+        assert!(db
+            .map::<String, u64>("")
+            .set(&"k".into(), &1)
+            .await
+            .is_err());
+        let ok = db.map::<String, u64>("ok");
+        for i in 0..20 {
+            ok.set(&format!("k{i}"), &i)
+                .await
+                .expect("other maps still save");
+        }
+    }
+    running.shutdown();
+}
+
 /// Runs against a real node when MYCELIUM_TEST_ADDR is set, e.g.
 /// cargo test --test extensive -- --ignored cross_machine
 #[tokio::test]
@@ -1247,6 +1274,13 @@ async fn misconfigured_nodes_refuse_to_start() {
         mycelium::Client::to(lan).connect().await.is_err(),
         "no unverified client off loopback"
     );
+    let err = mycelium::Client::to(free_addr())
+        .with_tls("node.crt", "node.key")
+        .connect()
+        .await
+        .err()
+        .expect("a certificate means nothing unverified");
+    assert!(err.to_string().contains("verified"), "{err}");
 }
 
 // ------------------------------------------------- the features added last

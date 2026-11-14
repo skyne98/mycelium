@@ -50,6 +50,7 @@ mod raft;
 mod transport;
 mod wal;
 
+pub use maps::MAX_MAP_NAME;
 pub use transport::{Error, Result};
 
 use bincode::config::standard;
@@ -954,6 +955,7 @@ impl From<raft::Member> for Member {
 #[derive(Clone, Debug)]
 pub struct Client {
     targets: Vec<(SocketAddr, Option<String>)>,
+    tls: Option<(PathBuf, PathBuf)>,
 }
 
 impl Client {
@@ -961,6 +963,7 @@ impl Client {
     pub fn to(addr: SocketAddr) -> Self {
         Self {
             targets: vec![(addr, None)],
+            tls: None,
         }
     }
 
@@ -968,6 +971,7 @@ impl Client {
     pub fn verified(addr: SocketAddr, name: impl Into<String>) -> Self {
         Self {
             targets: vec![(addr, Some(name.into()))],
+            tls: None,
         }
     }
 
@@ -975,12 +979,21 @@ impl Client {
     pub fn any(peers: impl IntoIterator<Item = Peer>) -> Self {
         Self {
             targets: peers.into_iter().map(|p| (p.addr, p.name)).collect(),
+            tls: None,
         }
     }
 
     /// Also try this node when others fail.
     pub fn or(mut self, peer: Peer) -> Self {
         self.targets.push((peer.addr, peer.name));
+        self
+    }
+
+    /// Present this certificate to the nodes, e.g. from `tailscale cert`, so
+    /// a node with `Node::allow` can admit this client by name. Verified
+    /// addresses only.
+    pub fn with_tls(mut self, cert: impl Into<PathBuf>, key: impl Into<PathBuf>) -> Self {
+        self.tls = Some((cert.into(), key.into()));
         self
     }
 
@@ -998,6 +1011,13 @@ impl Client {
                 .into());
             }
         }
+        let identity = match &self.tls {
+            Some(_) if !verified => {
+                return Err("Client::with_tls needs verified addresses (Client::verified)".into())
+            }
+            Some((cert, key)) => Some(transport::Identity::load(cert, key)?),
+            None => None,
+        };
         let remote = Remote {
             targets: self
                 .targets
@@ -1006,7 +1026,7 @@ impl Client {
                 .collect(),
             at: std::sync::atomic::AtomicUsize::new(0),
             endpoint: transport::client_endpoint(first.0)?,
-            cfg: transport::client_config(verified, None)?,
+            cfg: transport::client_config(verified, identity.as_ref())?,
             conn: tokio::sync::Mutex::new(None),
         };
         remote.conn().await?;
@@ -1066,7 +1086,10 @@ impl Node {
     }
 
     /// Only clients whose verified certificate carries one of these names may
-    /// use this node (members always may). Needs TLS.
+    /// use this node (members always may; a client presents its certificate
+    /// with `Client::with_tls`), and only these names may join the cluster
+    /// through it. Without an allowlist anyone may use the node, and only
+    /// nodes in this node's own domain (its tailnet) may join. Needs TLS.
     pub fn allow(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.allow = Some(names.into_iter().map(Into::into).collect());
         self

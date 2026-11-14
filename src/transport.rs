@@ -212,6 +212,11 @@ impl<'a> Blobs<'a> {
         self.at >= self.buf.len()
     }
 
+    /// Everything not taken yet.
+    pub fn rest(&self) -> &'a [u8] {
+        self.buf.get(self.at..).unwrap_or_default()
+    }
+
     pub fn take(&mut self) -> Result<&'a [u8]> {
         let head = self
             .buf
@@ -358,6 +363,10 @@ mod tests {
         assert_eq!(b.u64().unwrap(), 7);
         assert_eq!(b.take().unwrap(), b"");
         assert!(b.is_empty());
+        assert_eq!(b.rest(), b"");
+        let mut b = Blobs::new(&body);
+        b.take().unwrap();
+        assert_eq!(b.rest(), &body[8..]);
         let mut cut = Blobs::new(&body[..body.len() - 9]);
         cut.take().unwrap();
         assert!(cut.take().is_err());

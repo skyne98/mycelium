@@ -1059,8 +1059,8 @@ impl Core {
         self.state_synced >= self.state_seq && self.durable >= idx
     }
 
-    pub fn snapshot_dir(&self) -> Option<std::path::PathBuf> {
-        self.wal.as_ref().map(|w| w.dir().to_path_buf())
+    pub fn snapshot_file(&self) -> Option<Arc<crate::wal::SnapshotFile>> {
+        self.wal.as_ref().map(|w| w.snapshots())
     }
 
     /// Enough has been applied since the last snapshot: take one. Without a
