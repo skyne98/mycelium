@@ -7,9 +7,13 @@
 //!   cargo run --example hello tailnet <port>               # cluster with every tailnet machine
 //!   cargo run --example hello join    <addr>[=name]...     # attach (fails over) and use
 //!   cargo run --example hello status  <addr>[=name]        # role, term, commit, lag
+//!   cargo run --example hello secret                       # a new cluster secret
 //!
-//! A peer is `addr` (unverified, loopback only) or `addr=name` (verified).
+//! A peer is `addr` or `addr=name` (verified against a certificate name).
+//! MYCELIUM_SECRET: secure nodes and clients with a shared secret; peers are
+//!   addresses, on any network. No certificates.
 //! MYCELIUM_CERT / MYCELIUM_KEY: serve with real certificates (tailscale cert).
+//! Neither: unverified, loopback only.
 //! MYCELIUM_DATA: where the log and maps live.
 
 use mycelium::{Client, Mycelium, Node, Peer};
@@ -36,7 +40,21 @@ fn peer(spec: &str) -> Peer {
     }
 }
 
+fn secret() -> Option<String> {
+    std::env::var("MYCELIUM_SECRET").ok()
+}
+
+fn client(c: Client) -> Client {
+    match secret() {
+        Some(s) => c.with_secret(s),
+        None => c,
+    }
+}
+
 fn configured(mut node: Node) -> Node {
+    if let Some(s) = secret() {
+        node = node.with_secret(s);
+    }
     if let (Ok(cert), Ok(key)) = (
         std::env::var("MYCELIUM_CERT"),
         std::env::var("MYCELIUM_KEY"),
@@ -75,13 +93,17 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         Some("tailnet") => {
             let port: u16 = arg(2, "7777").parse()?;
             let me = mycelium::tailnet_self(port)?;
-            let peers = mycelium::tailnet_peers(port)?;
+            let mut peers = mycelium::tailnet_peers(port)?;
+            if secret().is_some() {
+                // With a secret, peers are addresses; their names come from those.
+                peers = peers.into_iter().map(|p| Peer::new(p.addr)).collect();
+            }
             println!("cluster: {} + {} peers", me.addr, peers.len());
             configured(Node::cluster(me.addr, peers)).serve().await?
         }
         Some("status") => {
             let spec = arg(2, "127.0.0.1:7777");
-            let node = Client::any([peer(&spec)]).connect().await?;
+            let node = client(Client::any([peer(&spec)])).connect().await?;
             println!("{}", node.status().await?);
         }
         Some("join") => {
@@ -90,8 +112,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             } else {
                 vec!["127.0.0.1:7777".into()]
             };
-            run(Client::any(specs.iter().map(|s| peer(s))).connect().await?).await?
+            run(client(Client::any(specs.iter().map(|s| peer(s))))
+                .connect()
+                .await?)
+            .await?
         }
+        Some("secret") => println!("{}", mycelium::new_secret()),
         _ => run(Mycelium::local()).await?,
     }
     Ok(())

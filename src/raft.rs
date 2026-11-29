@@ -129,9 +129,15 @@ pub(crate) struct Core {
     pub io_error: Option<String>,
     /// xorshift state for election jitter; seeded per node, settable in tests.
     pub rng: u64,
-    /// The latest durable snapshot, kept to send to lagging followers.
+    /// The latest durable snapshot, kept to send to lagging followers. The
+    /// log in memory reaches back to the snapshot before it (`snap_index`), so
+    /// a follower less than one interval behind catches up from the log; on
+    /// disk it starts after this one.
     // ponytail: held in memory; stream from the file if states outgrow RAM.
     pub snapshot: Option<Arc<Snapshot>>,
+    /// Membership as of `snapshot`: becomes `base_config` once the log is cut
+    /// back to it.
+    snapshot_config: Vec<Member>,
     /// The membership this node was started with; a simulated restart needs it.
     #[cfg_attr(not(test), allow(dead_code))]
     bootstrap: Vec<Member>,
@@ -267,6 +273,7 @@ impl Core {
             None => (base_config.clone(), snap_index),
         };
         machine.config = base_config.clone();
+        let snapshot_config = base_config.clone();
         let mut core = Self {
             me,
             term: loaded.term,
@@ -300,6 +307,7 @@ impl Core {
             io_error: None,
             rng: random_u64(),
             snapshot,
+            snapshot_config,
             bootstrap,
         };
         core.reset_deadline(now);
@@ -773,6 +781,7 @@ impl Core {
         self.snap_index = index;
         self.snap_term = term;
         self.base_config = machine.config.clone();
+        self.snapshot_config = machine.config.clone();
         self.machine = machine;
         self.commit = index;
         self.applied = index;
@@ -1068,7 +1077,7 @@ impl Core {
     pub fn snapshot_job(&mut self) -> Option<SnapshotJob> {
         if self.snapshotting
             || self.io_error.is_some()
-            || self.applied < self.snap_index + self.snapshot_every.max(1)
+            || self.applied < self.snapshot_index() + self.snapshot_every.max(1)
         {
             return None;
         }
@@ -1086,23 +1095,36 @@ impl Core {
         Some(job)
     }
 
-    /// The snapshot is durable: drop the log it covers.
+    /// The newest snapshot's index: what a restart would load.
+    pub fn snapshot_index(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map_or(self.snap_index, |s| s.index)
+            .max(self.snap_index)
+    }
+
+    /// The snapshot is durable: drop the log it covers. In memory, the log is
+    /// cut back only to the snapshot before this one, so a follower that fell
+    /// less than one interval behind catches up from the log rather than
+    /// needing the whole state, which under load could leave it chasing
+    /// snapshot after snapshot. On disk the log starts after this snapshot.
     pub fn compact(&mut self, snap: Arc<Snapshot>, config: Vec<Member>) {
         self.snapshotting = false;
         let index = snap.index;
-        if index <= self.snap_index || index > self.applied {
+        if index <= self.snapshot_index() || index > self.applied || self.term_at(index).is_none() {
             return;
         }
-        self.snapshot = Some(snap);
-        let Some(term) = self.term_at(index) else {
-            return;
-        };
-        self.log.drain(..(index - self.snap_index) as usize);
-        self.snap_index = index;
-        self.snap_term = term;
-        self.base_config = config;
+        let prev = self.snapshot.replace(snap);
+        let prev_config = std::mem::replace(&mut self.snapshot_config, config);
+        if let Some(prev) = prev.filter(|p| p.index > self.snap_index) {
+            self.log.drain(..(prev.index - self.snap_index) as usize);
+            self.snap_index = prev.index;
+            self.snap_term = prev.term;
+            self.base_config = prev_config;
+        }
         if let Some(w) = &mut self.wal {
-            if let Err(e) = w.reset(index, self.log.iter().map(|e| (e.term, &e.cmd[..]))) {
+            let after = &self.log[(index - self.snap_index) as usize..];
+            if let Err(e) = w.reset(index, after.iter().map(|e| (e.term, &e.cmd[..]))) {
                 self.stop(format!("log compaction failed: {e}"));
                 return;
             }

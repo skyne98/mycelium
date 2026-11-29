@@ -44,6 +44,8 @@ macro_rules! trace {
     };
 }
 
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod faults;
 mod maps;
 mod node;
 mod raft;
@@ -51,7 +53,7 @@ mod transport;
 mod wal;
 
 pub use maps::MAX_MAP_NAME;
-pub use transport::{Error, Result};
+pub use transport::{new_secret, Error, Result};
 
 use bincode::config::standard;
 use bytes::Bytes;
@@ -83,6 +85,12 @@ pub struct Peer {
 impl Peer {
     /// Unverified, loopback only.
     pub fn local(addr: SocketAddr) -> Self {
+        Self { addr, name: None }
+    }
+
+    /// A node known by its address alone: on loopback, or anywhere in a
+    /// cluster that shares a secret (`Node::with_secret`).
+    pub fn new(addr: SocketAddr) -> Self {
         Self { addr, name: None }
     }
 
@@ -251,7 +259,15 @@ impl Remote {
         loop {
             let attempt = match self.conn().await {
                 Ok((i, c)) => match self.once(&c, role, &body).await {
-                    Ok(frame) => return node::reply(frame),
+                    Ok(frame) => match node::reply(frame) {
+                        // That node cannot serve this now (stopped, or no
+                        // leader in reach); another may. Retries are safe.
+                        Err(e) if e.is::<node::Unavailable>() => {
+                            self.drop_conn(i).await;
+                            e
+                        }
+                        done => return done,
+                    },
                     Err(e) => {
                         self.drop_conn(i).await;
                         e
@@ -266,18 +282,30 @@ impl Remote {
         }
     }
 
-    async fn open(&self, role: u8, body: &[u8]) -> Result<(usize, quinn::RecvStream)> {
+    /// Opens a long-lived request. The caller keeps the send side for as long
+    /// as it listens: dropping it, with the receive side, tells the node it
+    /// left and frees the stream. With `acked`, waits for the node's empty
+    /// frame saying the subscription is in place.
+    async fn open(&self, role: u8, body: &[u8], acked: bool) -> Result<Opened> {
         let (i, c) = self.conn().await?;
         let opened = async {
-            let (mut send, recv) = c.open_bi().await?;
+            let (mut send, mut recv) = c.open_bi().await?;
             send.write_all(&[role]).await?;
             transport::put(&mut send, body).await?;
-            // Keep the send side alive: dropping it would tell the node we left.
-            std::mem::forget(send);
-            Ok::<_, Error>(recv)
+            if acked {
+                let ack = tokio::time::timeout(node::DEADLINE, transport::get(&mut recv))
+                    .await
+                    .map_err(|_| "the node did not confirm the subscription")??;
+                if !ack.is_empty() {
+                    return Err(node::reply(ack)
+                        .err()
+                        .unwrap_or_else(|| "unexpected reply".into()));
+                }
+            }
+            Ok::<_, Error>((send, recv))
         };
         match opened.await {
-            Ok(r) => Ok((i, r)),
+            Ok((send, recv)) => Ok((i, send, recv)),
             Err(e) => {
                 self.drop_conn(i).await;
                 Err(e)
@@ -286,19 +314,28 @@ impl Remote {
     }
 
     /// A long-lived subscription that reconnects, to any address, on failure.
-    /// `resume` builds the request from the last frame seen; `decode` turns a
-    /// frame into an item, or None for a frame that means "start over".
+    /// `next_request` builds the request from the last frame seen; `decode`
+    /// turns a frame into an item, or None for a frame that means "start
+    /// over". `first` is a stream already opened for the first request.
+    #[allow(clippy::too_many_arguments)]
     fn subscribe<T: Send + 'static>(
         self: Arc<Self>,
         role: u8,
         mut request: Vec<u8>,
+        mut first: Option<Opened>,
+        acked: bool,
         mut next_request: impl FnMut(&T) -> Option<Vec<u8>> + Send + 'static,
         decode: impl Fn(&[u8]) -> Option<T> + Send + 'static,
     ) -> mpsc::Receiver<T> {
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
             loop {
-                if let Ok((i, mut recv)) = self.open(role, &request).await {
+                let opened = match first.take() {
+                    Some(o) => Ok(o),
+                    None => self.open(role, &request, acked).await,
+                };
+                // `_send` lives exactly as long as this subscription.
+                if let Ok((i, _send, mut recv)) = opened {
                     loop {
                         let frame = tokio::select! {
                             f = transport::get(&mut recv) => f,
@@ -338,6 +375,8 @@ impl Remote {
         self.subscribe(
             node::FOLLOW,
             first,
+            None,
+            false,
             move |(idx, _): &(u64, Bytes)| Some(req(&name, idx + 1)),
             |frame| {
                 let mut b = Blobs::new(frame);
@@ -346,11 +385,26 @@ impl Remote {
         )
     }
 
-    fn map_watch(self: Arc<Self>, name: String) -> mpsc::Receiver<(String, Option<Vec<u8>>)> {
+    /// Returns once the node is subscribed, so no change made after this
+    /// returns can be missed.
+    async fn map_watch(
+        self: Arc<Self>,
+        name: String,
+    ) -> Result<mpsc::Receiver<(String, Option<Vec<u8>>)>> {
         let req = parts(&[name.as_bytes()]);
-        self.subscribe(
+        let deadline = Instant::now() + node::DEADLINE;
+        let first = loop {
+            match self.open(node::MAP_WATCH, &req, true).await {
+                Ok(o) => break o,
+                Err(e) if Instant::now() + Duration::from_millis(200) > deadline => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        };
+        Ok(self.subscribe(
             node::MAP_WATCH,
             req,
+            Some(first),
+            true,
             |_| None,
             |frame| {
                 let mut b = Blobs::new(frame);
@@ -359,9 +413,12 @@ impl Remote {
                 let v = b.take().ok()?.to_vec();
                 Some((key, present.then_some(v)))
             },
-        )
+        ))
     }
 }
+
+/// A long-lived request's stream: (connection index, send side, receive side).
+type Opened = (usize, quinn::SendStream, quinn::RecvStream);
 
 #[derive(Clone)]
 enum Backend {
@@ -498,10 +555,7 @@ impl Backend {
     async fn map_watch(&self, name: &str) -> Result<mpsc::Receiver<(String, Option<Vec<u8>>)>> {
         match self {
             Backend::Local(s) => Ok(s.map_watch(name.to_string())),
-            Backend::Remote(r) => {
-                r.conn().await?;
-                Ok(r.clone().map_watch(name.to_string()))
-            }
+            Backend::Remote(r) => r.clone().map_watch(name.to_string()).await,
         }
     }
 
@@ -625,7 +679,12 @@ impl<T> Stream<T> {
             .await?;
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
-            while let Some((idx, bytes)) = raw.recv().await {
+            loop {
+                let next = tokio::select! {
+                    r = raw.recv() => r,
+                    _ = tx.closed() => None,
+                };
+                let Some((idx, bytes)) = next else { return };
                 let body = bytes.get(FP_LEN..).unwrap_or(&bytes).to_vec();
                 if tx.send((idx, Raw(body))).await.is_err() {
                     return;
@@ -671,7 +730,12 @@ impl<T: Serialize + DeserializeOwned> Stream<T> {
         let (tx, rx) = mpsc::channel(256);
         let (fp, skipped) = (self.fp, self.skipped.clone());
         tokio::spawn(async move {
-            while let Some((idx, bytes)) = raw.recv().await {
+            loop {
+                let next = tokio::select! {
+                    r = raw.recv() => r,
+                    _ = tx.closed() => None,
+                };
+                let Some((idx, bytes)) = next else { return };
                 match decode::<T>(fp, &bytes) {
                     Ok(Some(v)) => {
                         if tx.send((idx, v)).await.is_err() {
@@ -762,7 +826,12 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Map<K, V>
         let (tx, rx) = mpsc::channel(256);
         let fp = self.fp;
         tokio::spawn(async move {
-            while let Some((k, v)) = raw.recv().await {
+            loop {
+                let next = tokio::select! {
+                    r = raw.recv() => r,
+                    _ = tx.closed() => None,
+                };
+                let Some((k, v)) = next else { return };
                 let Some(kb) = maps::unhex(&k) else { continue };
                 let Ok((k, _)) = bincode::serde::decode_from_slice::<K, _>(&kb, standard()) else {
                     continue;
@@ -956,6 +1025,7 @@ impl From<raft::Member> for Member {
 pub struct Client {
     targets: Vec<(SocketAddr, Option<String>)>,
     tls: Option<(PathBuf, PathBuf)>,
+    secret: Option<String>,
 }
 
 impl Client {
@@ -964,6 +1034,7 @@ impl Client {
         Self {
             targets: vec![(addr, None)],
             tls: None,
+            secret: None,
         }
     }
 
@@ -972,6 +1043,7 @@ impl Client {
         Self {
             targets: vec![(addr, Some(name.into()))],
             tls: None,
+            secret: None,
         }
     }
 
@@ -980,6 +1052,7 @@ impl Client {
         Self {
             targets: peers.into_iter().map(|p| (p.addr, p.name)).collect(),
             tls: None,
+            secret: None,
         }
     }
 
@@ -997,8 +1070,38 @@ impl Client {
         self
     }
 
+    /// The cluster's secret (`mycelium::new_secret`): this client proves it
+    /// holds it, and trusts only nodes that do. No certificates involved;
+    /// nodes are given by address (`Client::to`, `Peer::new`).
+    pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
+        self.secret = Some(secret.into());
+        self
+    }
+
     pub async fn connect(self) -> Result<Mycelium> {
         let first = self.targets.first().ok_or("no address to connect to")?;
+        if let Some(secret) = &self.secret {
+            if self.tls.is_some() {
+                return Err("Client::with_secret or Client::with_tls, not both".into());
+            }
+            if let Some((a, _)) = self.targets.iter().find(|(_, n)| n.is_some()) {
+                return Err(format!("{a}: with a secret, nodes are addresses (Peer::new)").into());
+            }
+            let ca = transport::ClusterCa::from_secret(secret)?;
+            let remote = Remote {
+                targets: self
+                    .targets
+                    .iter()
+                    .map(|(a, _)| (*a, transport::node_name(a.ip())))
+                    .collect(),
+                at: std::sync::atomic::AtomicUsize::new(0),
+                endpoint: transport::client_endpoint(first.0)?,
+                cfg: transport::client_config_cluster(&ca.client_identity()?, &ca)?,
+                conn: tokio::sync::Mutex::new(None),
+            };
+            remote.conn().await?;
+            return Ok(Mycelium::with(Backend::Remote(Arc::new(remote))));
+        }
         let verified = first.1.is_some();
         for (addr, name) in &self.targets {
             if name.is_some() != verified {
@@ -1039,6 +1142,7 @@ impl Client {
 pub struct Node {
     bind: SocketAddr,
     tls: Option<(PathBuf, PathBuf)>,
+    secret: Option<String>,
     peers: Vec<Peer>,
     join: Option<Vec<Peer>>,
     allow: Option<Vec<String>>,
@@ -1052,6 +1156,7 @@ impl Node {
         Self {
             bind: addr,
             tls: None,
+            secret: None,
             peers: Vec::new(),
             join: None,
             allow: None,
@@ -1082,6 +1187,16 @@ impl Node {
     /// Serve this certificate (e.g. from `tailscale cert`) and present it to peers.
     pub fn with_tls(mut self, cert: impl Into<PathBuf>, key: impl Into<PathBuf>) -> Self {
         self.tls = Some((cert.into(), key.into()));
+        self
+    }
+
+    /// Secure the cluster with a shared secret (`mycelium::new_secret`)
+    /// instead of certificates: every node and client holding it derives the
+    /// same private CA, mints its own certificate at startup, and admits only
+    /// the others that hold it. Peers are addresses (`Peer::new`); works on
+    /// any network, with nothing to issue, renew or publish.
+    pub fn with_secret(mut self, secret: impl Into<String>) -> Self {
+        self.secret = Some(secret.into());
         self
     }
 
@@ -1123,6 +1238,25 @@ impl Node {
             .iter()
             .chain(self.join.iter().flatten())
             .collect();
+        if let Some(secret) = &self.secret {
+            if self.tls.is_some() {
+                return Err("Node::with_secret or Node::with_tls, not both".into());
+            }
+            if self.allow.is_some() {
+                return Err(
+                    "Node::allow needs Node::with_tls; with a secret, holders are admitted".into(),
+                );
+            }
+            if let Some(p) = others.iter().find(|p| p.name.is_some()) {
+                return Err(format!(
+                    "peer {}: with a secret, peers are addresses (Peer::new)",
+                    p.addr
+                )
+                .into());
+            }
+            transport::ClusterCa::from_secret(secret)?;
+            return Ok(());
+        }
         if self.tls.is_some() {
             if let Some(p) = others.iter().find(|p| p.name.is_none()) {
                 return Err(
@@ -1153,18 +1287,34 @@ impl Node {
     /// Bind and run in the background.
     pub async fn start(self) -> Result<Running> {
         self.check()?;
-        let identity = match &self.tls {
-            Some((cert, key)) => Some(transport::Identity::load(cert, key)?),
+        let cluster = match &self.secret {
+            Some(s) => Some(Arc::new(transport::ClusterCa::from_secret(s)?)),
             None => None,
+        };
+        let identity = match (&self.tls, &cluster) {
+            (Some((cert, key)), _) => Some(transport::Identity::load(cert, key)?),
+            (None, Some(ca)) => Some(ca.issue(&transport::node_name(self.bind.ip()))?),
+            (None, None) => None,
+        };
+        // With a secret, a node's name follows from its address.
+        let named = |peers: Vec<Peer>| -> Vec<Peer> {
+            if cluster.is_none() {
+                return peers;
+            }
+            peers
+                .into_iter()
+                .map(|p| Peer::verified(p.addr, transport::node_name(p.addr.ip())))
+                .collect()
         };
         let shared = node::start(node::Config {
             bind: self.bind,
-            peers: self.peers,
+            peers: named(self.peers),
             identity,
             dir: self.data_dir,
-            join: self.join,
+            join: self.join.map(named),
             allow: self.allow,
             snapshot_every: self.snapshot_every,
+            cluster,
         })?;
         Ok(Running {
             addr: shared.me,

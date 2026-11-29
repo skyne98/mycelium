@@ -35,6 +35,8 @@ struct Net {
     /// (candidate, term, pre) -> voters who granted.
     tally: HashMap<(usize, u64, bool), Vec<usize>>,
     log: Vec<String>,
+    /// Snapshots sent by leaders.
+    snaps: u64,
 }
 
 fn voter(a: SocketAddr) -> Member {
@@ -88,6 +90,7 @@ impl Net {
             proposed: 0,
             tally: HashMap::new(),
             log: Vec::new(),
+            snaps: 0,
         }
     }
 
@@ -166,6 +169,7 @@ impl Net {
                     Outbound::Append(r) => self.send(i, j, Msg::App(r, now)),
                     Outbound::Snapshot => {
                         if let Some(s) = &snap {
+                            self.snaps += 1;
                             self.send(i, j, Msg::Snap(term, self.addrs[i], s.clone(), now));
                         }
                     }
@@ -379,16 +383,39 @@ impl Net {
 fn dump(net: &Net) -> String {
     let mut s = net.log.join("\n");
     for (i, c) in net.nodes.iter().enumerate() {
+        let members: Vec<String> = c
+            .config
+            .iter()
+            .map(|m| {
+                let i = net.addrs.iter().position(|a| *a == m.addr).unwrap_or(99);
+                format!("n{i}{}", if m.voter { "" } else { "(learner)" })
+            })
+            .collect();
         s += &format!(
-            "\nn{i}: {:?} t{} leader {:?} snap {} last {} commit {} voters {}",
+            "\nn{i}: {:?} t{} leader {:?} snap {} last {} commit {} members [{}]{}",
             c.role,
             c.term,
             c.leader,
             c.snap_index,
             c.last_index(),
             c.commit,
-            c.config.iter().filter(|m| m.voter).count()
+            members.join(" "),
+            c.io_error
+                .as_ref()
+                .map(|e| format!(" STOPPED: {e}"))
+                .unwrap_or_default()
         );
+        let mut progress: Vec<(usize, &Progress)> =
+            c.progress.iter().map(|(a, p)| (net.idx(*a), p)).collect();
+        progress.sort_by_key(|(j, _)| *j);
+        for (j, p) in progress {
+            s += &format!(
+                "\n    -> n{j}: next {} matched {} heard {:?} ago",
+                p.next,
+                p.matched,
+                net.now().saturating_duration_since(p.last_ack)
+            );
+        }
     }
     s
 }
@@ -539,16 +566,18 @@ fn compaction_and_snapshots_bring_a_far_behind_node_back() {
     }
     net.step(500);
     assert!(
-        net.nodes[l].snap_index >= 40,
+        net.nodes[l].snapshot_index() >= 40,
         "the leader compacted: {}",
         dump(&net)
     );
     assert!(
-        net.nodes[l].last_index() - net.nodes[l].snap_index < 20,
-        "and dropped the old log"
+        net.nodes[l].snap_index >= 30 && net.nodes[l].last_index() - net.nodes[l].snap_index <= 21,
+        "and dropped the old log, keeping at most two intervals: {}",
+        dump(&net)
     );
     net.down[f] = false;
     net.step(2000);
+    assert!(net.snaps > 0, "so the far-behind node needed the snapshot");
     assert_eq!(
         net.nodes[f].machine.len("s"),
         50,
@@ -562,6 +591,44 @@ fn compaction_and_snapshots_bring_a_far_behind_node_back() {
         50,
         "and it survives a restart from the snapshot"
     );
+}
+
+#[test]
+fn a_follower_a_little_behind_catches_up_from_the_log() {
+    let mut net = Net::new(3, 8);
+    for c in &mut net.nodes {
+        c.snapshot_every = 20;
+    }
+    let l = settle(&mut net);
+    let f = (0..3).find(|i| *i != l).unwrap();
+    for _ in 0..30 {
+        net.propose();
+        net.step(20);
+    }
+    net.step(300);
+    // The follower misses less than one interval, but the leader compacts
+    // in between: before, that cut the log past it and forced a snapshot.
+    net.down[f] = true;
+    for _ in 0..15 {
+        net.propose();
+        net.step(20);
+    }
+    net.step(300);
+    let (leader, behind) = (&net.nodes[l], net.nodes[f].last_index());
+    assert!(
+        leader.snapshot_index() > behind && leader.snap_index <= behind,
+        "the leader compacted past the follower, and its log still reaches it:\n{}",
+        dump(&net)
+    );
+    net.down[f] = false;
+    net.step(1000);
+    assert_eq!(
+        net.nodes[f].machine.len("s"),
+        net.nodes[l].machine.len("s"),
+        "caught up:\n{}",
+        dump(&net)
+    );
+    assert_eq!(net.snaps, 0, "from the log, without a snapshot");
 }
 
 #[test]
@@ -643,11 +710,15 @@ fn leadership_transfer_skips_the_election_timeout() {
 
 #[test]
 fn chaos_keeps_every_safety_property() {
-    let seeds: u64 = std::env::var("CHAOS_SEEDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(40);
-    for seed in 1..=seeds {
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d)
+    };
+    // CHAOS_FROM lets several processes split a long run between them.
+    let (seeds, from) = (env("CHAOS_SEEDS", 40), env("CHAOS_FROM", 1));
+    for seed in from..from + seeds {
         let n = if seed.is_multiple_of(2) { 5 } else { 3 };
         let mut net = Net::new(n, seed);
         if seed.is_multiple_of(3) {
@@ -697,15 +768,34 @@ fn chaos_keeps_every_safety_property() {
         net.down = vec![false; n];
         net.loss = 0;
         settle(&mut net);
+        // Within a minute of simulated time (many elections' worth) a write
+        // commits and every state machine agrees. A fixed short window is not
+        // enough: an election can still be finishing as it closes.
         let mut rx = net.propose().unwrap();
-        for _ in 0..100 {
+        let (mut progressed, mut lens) = (false, Vec::new());
+        for _ in 0..600 {
             net.step(100);
-            if !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            match rx.try_recv() {
+                Ok(Ok(_)) => progressed = true,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                // Lost to a leader change: write again once there is a leader.
+                _ if !progressed => {
+                    if let Some(again) = net.propose() {
+                        rx = again;
+                    }
+                }
+                _ => {}
+            }
+            lens = net.nodes.iter().map(|c| c.machine.len("s")).collect();
+            if progressed && lens.iter().all(|l| *l == lens[0]) {
                 break;
             }
         }
-        net.step(2000);
-        let lens: Vec<u64> = net.nodes.iter().map(|c| c.machine.len("s")).collect();
+        assert!(
+            progressed,
+            "seed {seed}: no write committed within 60 s of healing\n{}",
+            dump(&net)
+        );
         assert!(
             lens.iter().all(|l| *l == lens[0]),
             "seed {seed}: state machines diverged after healing: {lens:?}\n{}",

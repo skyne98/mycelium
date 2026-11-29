@@ -52,7 +52,35 @@ resumes at the next index on the new node, without gaps or repeats.
 
 ## A cluster
 
-Every node lists every other node. With certificates:
+Every node lists every other node. The simplest way to secure them is one
+shared secret, made once and given to every node and client:
+
+```text
+cargo run --example hello secret        # mycelium-7b57…: keep it like a password
+```
+
+```rust
+let secret = std::env::var("MYCELIUM_SECRET")?;
+Node::cluster(my_addr, vec![Peer::new(laptop), Peer::new(vps)])
+    .with_secret(&secret)
+    .with_data_dir("/var/lib/mycelium")   // default: ~/.local/share/mycelium, never a temp dir
+    .serve()
+    .await?;
+
+let db = Client::any([Peer::new(laptop), Peer::new(vps)]).with_secret(&secret).connect().await?;
+```
+
+Every holder of the secret derives the same private CA from it, mints its own
+certificate at startup and trusts only certificates that CA signed: mutual
+TLS, encrypted and authenticated, on any network, with nothing to issue,
+renew or publish. Nodes are named after their address; whoever lacks the
+secret cannot even complete a handshake, client or node. The secret is 32
+random bytes, never a password, so a recorded handshake does not give it
+away; whoever holds it is a member, so changing it means a rolling restart.
+
+Or with real certificates, e.g. from Tailscale (each node's name is then
+published in Certificate Transparency logs, and they expire after 90 days;
+a node reads its files when it starts):
 
 ```text
 tailscale cert --cert-file node.crt --key-file node.key <host>.<tailnet>.ts.net
@@ -64,7 +92,6 @@ Node::cluster(my_addr, vec![
     Peer::verified(vps, "vps.tailnet.ts.net"),
 ])
 .with_tls("node.crt", "node.key")
-.with_data_dir("/var/lib/mycelium")   // default: ~/.local/share/mycelium, never a temp dir
 .serve()
 .await?;
 ```
@@ -72,8 +99,9 @@ Node::cluster(my_addr, vec![
 - **Identity.** A node serves its certificate and presents it when it calls a
   peer. Votes and replication are accepted only from a caller whose verified
   certificate names a listed peer, and the claimed sender must match it.
-  Clients need no certificate; they can read and write, not vote.
-- **Unverified mode** (`Peer::local`, `Client::to`) is refused off loopback, by
+  With certificates, clients need none; they can read and write, not vote.
+  With a secret, clients must hold it too.
+- **Unverified mode** (addresses without a secret) is refused off loopback, by
   construction, for both nodes and clients.
 - **Membership changes at runtime**, one server at a time (thesis 4.1).
   `Node::join(addr, via)` adds a node: it catches up as a non-voting learner,
@@ -92,7 +120,16 @@ Node::cluster(my_addr, vec![
   certificate with `Client::verified(..).with_tls("me.crt", "me.key")`.
   Members always pass.
 - **Any node serves clients.** Followers forward writes to the leader and ask it
-  for a read index, so a client never needs to know who leads.
+  for a read index, so a client never needs to know who leads. A node that has
+  heard from no leader for 5 s says so, and `Client::any` moves on to the next
+  node; its watches end there and resume on the next, without gaps.
+- **Relays.** When one member cannot reach another directly, a member that
+  reaches both carries its requests, one hop, until a dial every second finds
+  the direct path back. So a node cut off from the leader by a partial
+  partition still follows the log and counts toward the majority, and two
+  halves rejoined by a single link elect a leader. Each member checks that a
+  request's origin matches the certificate of whoever handed it over; the
+  target accepts relays only from members, about members.
 - **Durability.** The Raft log is a checksummed append-only file, fsynced with
   group commit before any acknowledgement; a torn tail is cut on restart.
   `(term, vote)` is written atomically (temp file, fsync, rename, fsync dir).
@@ -101,11 +138,16 @@ Node::cluster(my_addr, vec![
   clients move to another node. An unreadable `(term, vote)` or snapshot
   file stops the node from starting rather than letting it vote twice.
 - **Rejoining.** A node that was down, or partitioned, is repaired by the leader
-  from where its log diverges; maps catch up on the next pull.
+  from where its log diverges; maps catch up on the next pull. A node keeps
+  its QUIC connection-ID and stateless-reset key in its data dir, so after a
+  crash its next run tells peers their old connections are gone, and they
+  reconnect at once instead of waiting seconds for a request to time out.
 - **Compaction.** Every 10 000 entries (`Node::snapshot_every`) a node
-  snapshots its state and cuts the log behind it. A follower too far behind
-  gets the snapshot in 1 MiB chunks, then the tail. Restarts load the
-  snapshot and replay only the tail.
+  snapshots its state and cuts its log on disk behind it. In memory the log
+  reaches back to the snapshot before, so a follower less than one interval
+  behind catches up from the log; only one further behind gets the snapshot,
+  in 1 MiB chunks, then the tail. Restarts load the snapshot and replay only
+  the tail.
 - **Graceful stop.** `Running::stop()` (and `Node::serve` on Ctrl-C or
   SIGTERM) brings the most caught-up voter up to date and tells it to
   campaign at once (thesis 3.10), so writes pause for a round trip, not an
@@ -117,10 +159,15 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings as
 errors, the full suite and 500 chaos seeds on every push.
 
 ```text
-cargo test                     27 unit + 51 integration tests, ~20 s
+cargo test                     35 unit + 54 integration tests, ~20 s
 CHAOS_SEEDS=500 cargo test --release --lib chaos
+CHAOS_FROM=500001 CHAOS_SEEDS=500 ...                                          # another range, e.g. one per core
 MYCELIUM_TEST_ADDR=<ip>:<port>=<cert-name> cargo test --release -- --ignored   # 2 cross-machine
 ```
+
+Test harnesses that partition real clusters build with `--features
+fault-injection`: `mycelium::faults::block(a, b)` cuts the link between two
+members for nodes in that process. Normal builds do not have it.
 
 - **Raft safety, by simulation** (`src/raft/tests.rs`). Whole clusters of 3 and
   5 nodes under 10% message loss, random delay and reordering, partitions,
@@ -136,6 +183,13 @@ MYCELIUM_TEST_ADDR=<ip>:<port>=<cert-name> cargo test --release -- --ignored   #
   behind is restored by snapshot and survives a restart from it; membership
   changes refuse two servers at once, keep learners out of the quorum, and a
   removed leader hands over; a transfer elects the target in under 200 ms.
+- **Partial partitions, in process** (`src/node.rs`): a follower cut off from
+  the leader follows through another member; two halves rejoined by one link,
+  with logs that leave no node electable without relays, elect a leader; a
+  client and its watch move off a node that is cut off.
+- **A cluster secured by a secret** (`tests/extensive.rs`, `src/transport.rs`):
+  every holder derives the same CA; a client without the secret, or with
+  another one, gets nothing; a chosen password is refused as a secret.
 - **Real clusters over QUIC** (`tests/extensive.rs`): election, every entry on
   every node, failover with the log intact, writes refused without a majority,
   writes through any node, a rejoined node catching up, a whole-cluster restart
@@ -217,13 +271,18 @@ lost-packet count and RTT.
 
 - **Single-server membership changes only**, as the thesis recommends;
   replacing several nodes means several steps.
+- **Relays go one hop.** A member two hops from the leader along a chain of
+  links stays behind until a shorter path appears; the cluster still writes if
+  a majority is in reach.
 - **Snapshots are held in memory** to send to followers, and the state machine
   is in memory too: fine for homelab volumes, not for a terabyte stream.
 - **Ephemeral streams** live on the node you are connected to: a client that
   fails over to another node sees that node's ephemeral streams, not the old
   one's.
 - **Map watches coalesce**: a watcher sees the latest value per key, not every
-  intermediate one.
+  intermediate one. `watch()` returns once the node is subscribed, so every
+  change made after it returns is seen; a remote watch that fails over to
+  another node does not replay what changed in between.
 - **Map names** are 1 to 125 bytes (`MAX_MAP_NAME`): each map is saved in a
   file named after it.
 

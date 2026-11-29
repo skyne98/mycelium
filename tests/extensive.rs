@@ -511,6 +511,119 @@ async fn concurrent_map_writers_do_not_error() {
 }
 
 #[tokio::test]
+async fn a_client_survives_many_dropped_watches() {
+    // Each watch holds one of the connection's 1024 streams while it runs.
+    // Dropping it must give that back, even on a stream that stays quiet.
+    let addr = node_over_socket().await;
+    let db = Mycelium::join(addr).await.unwrap();
+    let durable = db.stream::<u64>("quiet");
+    let eph = db.stream::<u64>("quiet-eph").ephemeral();
+    let map = db.map::<String, u64>("quiet-map");
+    durable.append(&1).await.unwrap();
+    eph.append(&1).await.unwrap();
+    map.set(&"k".into(), &1).await.unwrap();
+    for i in 0..1500 {
+        let step = async {
+            let mut rx = durable.watch(0).await.unwrap();
+            assert_eq!(recv(&mut rx).await, Some((0, 1)));
+            drop(rx);
+            let mut rx = eph.watch(0).await.unwrap();
+            assert!(recv(&mut rx).await.is_some());
+            drop(rx);
+            drop(map.watch().await.unwrap());
+        };
+        tokio::time::timeout(Duration::from_secs(10), step)
+            .await
+            .unwrap_or_else(|_| panic!("watch {i} hung"));
+    }
+    let len = tokio::time::timeout(Duration::from_secs(10), durable.len()).await;
+    assert_eq!(len.expect("requests still answered").unwrap(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dropped_clients_release_their_connections() {
+    let addr = node_over_socket().await;
+    let fds = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let before = fds();
+    for _ in 0..300 {
+        let db = Mycelium::join(addr).await.unwrap();
+        let s = db.stream::<u64>("churn");
+        let _ = s.append(&1).await.unwrap();
+        let mut rx = s.watch(0).await.unwrap();
+        recv(&mut rx).await.unwrap();
+        let _m = db.map::<String, u64>("churn").watch().await.unwrap();
+    }
+    // Every client above is gone; their sockets must be too, once closed.
+    eventually("dropped clients' sockets are closed", || async {
+        fds() < before + 30
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_shared_secret_replaces_certificates() {
+    let secret = mycelium::new_secret();
+    let addrs: Vec<SocketAddr> = (0..3).map(|_| free_addr()).collect();
+    let dir = fresh_dir("secret");
+    let mut nodes = Vec::new();
+    for i in 0..3 {
+        let peers: Vec<Peer> = addrs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, a)| Peer::new(*a))
+            .collect();
+        let node = mycelium::Node::cluster(addrs[i], peers)
+            .with_secret(&secret)
+            .with_data_dir(&dir);
+        nodes.push(node.start().await.unwrap());
+    }
+    let all = || addrs.iter().map(|a| Peer::new(*a));
+    let db = mycelium::Client::any(all())
+        .with_secret(&secret)
+        .connect()
+        .await
+        .unwrap();
+    let s = db.stream::<u64>("s");
+    append_when_ready(&s, &7).await;
+    assert_eq!(s.len().await.unwrap(), 1);
+    let names: Vec<String> = db
+        .members()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| m.name)
+        .collect();
+    assert_eq!(names.len(), 3);
+    assert!(
+        names.iter().all(|n| n.ends_with(".node.mycelium")),
+        "{names:?}"
+    );
+
+    // Without the secret, or with another one, nothing gets in.
+    async fn denied(c: mycelium::Client) -> bool {
+        match c.connect().await {
+            Err(_) => true,
+            Ok(db) => tokio::time::timeout(Duration::from_secs(15), db.stream::<u64>("s").len())
+                .await
+                .map_or(true, |r| r.is_err()),
+        }
+    }
+    assert!(denied(mycelium::Client::to(addrs[0])).await, "no secret");
+    let other = mycelium::Client::any(all()).with_secret(mycelium::new_secret());
+    assert!(denied(other).await, "another secret, another cluster");
+    let chosen = mycelium::Node::bind(free_addr()).with_secret("correct horse battery staple");
+    assert!(
+        chosen.start().await.is_err(),
+        "a chosen password is not a secret"
+    );
+    for n in &nodes {
+        n.shutdown();
+    }
+}
+
+#[tokio::test]
 async fn a_map_name_that_cannot_be_saved_is_refused_and_harms_nothing() {
     let dir = fresh_dir("map-names");
     let running = mycelium::Node::bind(free_addr())
@@ -1273,6 +1386,20 @@ async fn misconfigured_nodes_refuse_to_start() {
     assert!(
         mycelium::Client::to(lan).connect().await.is_err(),
         "no unverified client off loopback"
+    );
+    let secret = mycelium::new_secret();
+    let both = mycelium::Node::bind(free_addr())
+        .with_secret(&secret)
+        .with_tls("node.crt", "node.key");
+    assert!(
+        both.start().await.is_err(),
+        "a secret or certificates, not both"
+    );
+    let named = vec![Peer::verified(free_addr(), "x.example")];
+    let named = mycelium::Node::cluster(free_addr(), named).with_secret(&secret);
+    assert!(
+        named.start().await.is_err(),
+        "with a secret, peers are addresses"
     );
     let err = mycelium::Client::to(free_addr())
         .with_tls("node.crt", "node.key")

@@ -47,8 +47,37 @@ const TIMEOUT_NOW: u8 = 27;
 const PROPOSE: u8 = 28;
 const JOIN: u8 = 29;
 const LEAVE: u8 = 30;
+/// "Deliver this to that member for me": when one member cannot reach
+/// another directly, a third that reaches both carries the request.
+const RELAY: u8 = 31;
+/// A request carried by RELAY, as it arrives at its target.
+const RELAYED: u8 = 32;
+
+/// Requests a member may carry for another. Never RELAY or RELAYED: one hop.
+fn relayable(role: u8) -> bool {
+    matches!(
+        role,
+        VOTE | APPEND_ENTRIES
+            | FORWARD
+            | READ_INDEX
+            | MAP_PUSH
+            | MAP_PULL
+            | SNAPSHOT_CHUNK
+            | TIMEOUT_NOW
+            | PROPOSE
+            | JOIN
+            | LEAVE
+    )
+}
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+/// While a peer's direct path is down, how often to try it again, and for how
+/// long: a dial, not a request, so nothing is sent twice.
+const PROBE_EVERY: Duration = Duration::from_secs(1);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// A follower that has heard from no leader for this long cannot serve
+/// streams; it says so, and clients go elsewhere. Longer than an election.
+const CUT_OFF: Duration = Duration::from_secs(5);
 /// How long a write or a read keeps trying across leader changes.
 pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 const PULL_EVERY: Duration = Duration::from_secs(1);
@@ -64,9 +93,64 @@ struct Link {
     conn: Mutex<Option<Connection>>,
     dial: tokio::sync::Mutex<()>,
     kick: Notify,
+    path: Mutex<Path>,
+}
+
+/// How the direct path to a peer has been doing.
+#[derive(Default)]
+struct Path {
+    /// The last request that went through directly.
+    ok: Option<Instant>,
+    /// Requests have been failing directly since then: go through others.
+    down: Option<Instant>,
+    /// The last dial to see whether the direct path is back.
+    probed: Option<Instant>,
+    /// No member could carry a request either: until a second has passed,
+    /// fail at once rather than ship requests nobody can deliver.
+    relay_failed: Option<Instant>,
 }
 
 impl Link {
+    fn path(&self) -> MutexGuard<'_, Path> {
+        self.path.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn relaying(&self) -> bool {
+        self.path().down.is_some()
+    }
+
+    fn direct_ok(&self) {
+        let mut p = self.path();
+        p.ok = Some(Instant::now());
+        p.down = None;
+        p.relay_failed = None;
+    }
+
+    fn relayed(&self, ok: bool) {
+        self.path().relay_failed = (!ok).then(Instant::now);
+    }
+
+    fn relay_failed_recently(&self) -> bool {
+        self.path()
+            .relay_failed
+            .is_some_and(|t| t.elapsed() < PROBE_EVERY)
+    }
+
+    fn direct_failed(&self) {
+        let mut p = self.path();
+        p.down.get_or_insert_with(Instant::now);
+    }
+
+    /// While relaying, whether it is time to dial the peer again; claims the slot.
+    fn probe_due(&self) -> bool {
+        let mut p = self.path();
+        if p.down.is_none() || p.probed.is_some_and(|t| t.elapsed() < PROBE_EVERY) {
+            return false;
+        }
+        p.probed = Some(Instant::now());
+        true
+    }
+
     fn slot(&self) -> MutexGuard<'_, Option<Connection>> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -95,6 +179,8 @@ pub(crate) struct Config {
     /// Certificate names allowed to act as clients. None: anyone.
     pub allow: Option<Vec<String>>,
     pub snapshot_every: u64,
+    /// A cluster secured by a shared secret: its derived CA.
+    pub cluster: Option<Arc<transport::ClusterCa>>,
 }
 
 /// Memory-only streams: ordered by this node, gone on restart.
@@ -119,6 +205,8 @@ pub(crate) struct Shared {
     /// Certificates in use: peer requests must carry a member's certificate.
     secure: bool,
     allow: Option<Vec<String>>,
+    /// With a cluster secret: the CA its links trust and are trusted by.
+    cluster: Option<Arc<transport::ClusterCa>>,
     /// A snapshot arriving from the leader, chunk by chunk.
     incoming: Mutex<Option<(u64, Vec<u8>)>>,
     /// The membership version links were last built for.
@@ -126,13 +214,33 @@ pub(crate) struct Shared {
     /// While joining: the membership the cluster reported, so this node can
     /// recognise the leader before its own log says who the members are.
     trusted: Mutex<Vec<Member>>,
+    started: Instant,
 }
 
-/// A reply frame is `[1] payload` or `[0] error`.
+/// This node cannot serve the request now (stopped, or no leader in reach),
+/// but another node may: clients move on when they get it.
+#[derive(Debug)]
+pub(crate) struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+fn unavailable(why: impl Into<String>) -> crate::Error {
+    Box::new(Unavailable(why.into()))
+}
+
+/// A reply frame is `[1] payload`, `[0] error` or `[2] unavailable here`.
 pub(crate) fn reply(out: Vec<u8>) -> Result<Vec<u8>> {
+    let text = || String::from_utf8_lossy(&out[1..]).into_owned();
     match out.first() {
         Some(1) => Ok(out[1..].to_vec()),
-        Some(0) => Err(String::from_utf8_lossy(&out[1..]).into_owned().into()),
+        Some(0) => Err(text().into()),
+        Some(2) => Err(unavailable(text())),
         _ => Err("malformed reply".into()),
     }
 }
@@ -237,10 +345,22 @@ pub(crate) fn decode_status(body: &[u8]) -> Result<crate::Status> {
     })
 }
 
+/// Where a node keeps its log, maps and keys: one directory per address.
+fn node_dir(base: &std::path::Path, addr: SocketAddr) -> PathBuf {
+    base.join(addr.to_string().replace([':', '.', '[', ']'], "_"))
+}
+
 pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
-    let endpoint = match &cfg.identity {
-        Some(id) => transport::server_endpoint_cert(cfg.bind, id)?,
-        None => transport::server_endpoint_local(cfg.bind)?,
+    // Port 0 is a new address, and so a new node, every time: nothing to keep.
+    let reset_key = transport::reset_key(
+        (cfg.bind.port() != 0)
+            .then(|| node_dir(&cfg.dir, cfg.bind))
+            .as_deref(),
+    )?;
+    let endpoint = match (&cfg.identity, &cfg.cluster) {
+        (Some(id), Some(ca)) => transport::server_endpoint_cluster(cfg.bind, id, ca, &reset_key)?,
+        (Some(id), None) => transport::server_endpoint_cert(cfg.bind, id, &reset_key)?,
+        (None, _) => transport::server_endpoint_local(cfg.bind, &reset_key)?,
     };
     let solo = cfg.peers.is_empty() && cfg.join.is_none();
     let me = if solo {
@@ -249,9 +369,7 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
         cfg.bind
     };
     let my_name = cfg.identity.as_ref().and_then(|i| i.name());
-    let dir = cfg
-        .dir
-        .join(me.to_string().replace([':', '.', '[', ']'], "_"));
+    let dir = node_dir(&cfg.dir, me);
     let (wal, loaded) = Wal::open(&dir.join("raft"))?;
     let maps = Maps::open(dir.join("maps"))?;
     let bootstrap = if cfg.join.is_some() {
@@ -274,6 +392,7 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
         Some(endpoint.clone()),
         cfg.identity,
         cfg.allow,
+        cfg.cluster,
     );
     for p in cfg.peers.iter().chain(cfg.join.iter().flatten()) {
         s.link_for(p)?;
@@ -300,6 +419,7 @@ impl Shared {
         endpoint: Option<Endpoint>,
         identity: Option<Identity>,
         allow: Option<Vec<String>>,
+        cluster: Option<Arc<transport::ClusterCa>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             me,
@@ -316,9 +436,11 @@ impl Shared {
             secure: identity.is_some(),
             identity,
             allow,
+            cluster,
             incoming: Mutex::new(None),
             linked_version: std::sync::atomic::AtomicU64::new(u64::MAX),
             trusted: Mutex::new(Vec::new()),
+            started: Instant::now(),
         })
     }
 
@@ -332,7 +454,7 @@ impl Shared {
         }];
         let core =
             Core::new(me, solo, None, Default::default(), Instant::now()).expect("an empty core");
-        let s = Self::new(me, core, Maps::memory(), None, None, None);
+        let s = Self::new(me, core, Maps::memory(), None, None, None, None);
         tokio::spawn(s.clone().elections());
         tokio::spawn(s.clone().snapshots());
         tokio::spawn(s.clone().expiry());
@@ -362,6 +484,30 @@ impl Shared {
     /// commit and apply nothing more, so a watch here would wait forever.
     fn finished(&self) -> bool {
         self.stopped() || self.core().io_error.is_some()
+    }
+
+    /// No leader in reach for a while: streams cannot be served from here.
+    /// Maps still can; they need no leader.
+    fn cut_off(&self) -> bool {
+        if self.started.elapsed() < CUT_OFF {
+            return false;
+        }
+        let c = self.core();
+        !c.is_leader() && c.last_contact.is_none_or(|t| t.elapsed() >= CUT_OFF)
+    }
+
+    /// Resolves once this node is cut off.
+    async fn until_cut_off(&self) {
+        while !self.cut_off() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    fn cut_off_error(&self) -> crate::Error {
+        unavailable(format!(
+            "{} has heard from no leader for {CUT_OFF:?}",
+            self.me
+        ))
     }
 
     pub fn is_leader(&self) -> bool {
@@ -409,7 +555,7 @@ impl Shared {
             last_index: c.last_index(),
             commit: c.commit,
             applied: c.applied,
-            snapshot: c.snap_index,
+            snapshot: c.snapshot_index(),
             members,
             stopped: c.io_error.clone(),
         }
@@ -484,10 +630,14 @@ impl Shared {
         }
         let l = Arc::new(Link {
             peer: p.clone(),
-            cfg: transport::client_config(p.name.is_some(), self.identity.as_ref())?,
+            cfg: match (&self.cluster, &self.identity) {
+                (Some(ca), Some(id)) => transport::client_config_cluster(id, ca)?,
+                _ => transport::client_config(p.name.is_some(), self.identity.as_ref())?,
+            },
             conn: Mutex::new(None),
             dial: tokio::sync::Mutex::new(()),
             kick: Notify::new(),
+            path: Mutex::new(Path::default()),
         });
         self.links
             .lock()
@@ -583,7 +733,10 @@ impl Shared {
         let mut why = String::from("no leader");
         loop {
             if self.stopped() {
-                return Err("node stopped".into());
+                return Err(unavailable("node stopped"));
+            }
+            if self.cut_off() {
+                return Err(self.cut_off_error());
             }
             let proposed = {
                 let mut c = self.core();
@@ -686,6 +839,9 @@ impl Shared {
         }
         let mut rx = self.changed.subscribe();
         loop {
+            if forward && self.cut_off() {
+                return Err(self.cut_off_error());
+            }
             let next = {
                 let c = self.core();
                 if c.is_leader() {
@@ -806,20 +962,28 @@ impl Shared {
     async fn follow_remote(self: &Arc<Self>, body: &[u8], send: &mut SendStream) -> Result<()> {
         let mut b = Blobs::new(body);
         let (name, mut next, ephemeral) = (b.text()?, b.u64()?, b.take()? == [1]);
-        if ephemeral {
-            let mut rx = self.follow_ephemeral(name, next);
-            while let Some((i, e)) = rx.recv().await {
-                transport::put(send, &parts(&[&i.to_be_bytes(), &e])).await?;
-            }
-            return Ok(());
-        }
-        let mut rx = self.changed.subscribe();
         let gone = send.stopped();
         tokio::pin!(gone);
+        if ephemeral {
+            let mut rx = self.follow_ephemeral(name, next);
+            loop {
+                // A quiet stream must not keep a departed watcher's task alive.
+                let item = tokio::select! {
+                    r = rx.recv() => r,
+                    _ = &mut gone => None,
+                };
+                let Some((i, e)) = item else { return Ok(()) };
+                transport::put(send, &parts(&[&i.to_be_bytes(), &e])).await?;
+            }
+        }
+        let mut rx = self.changed.subscribe();
         loop {
             let batch = tokio::select! {
                 b = self.batch(&name, next, &mut rx) => b,
                 _ = &mut gone => None,
+                // Nothing new can arrive here: end the watch, so the client
+                // resumes it on a node that can still follow the log.
+                _ = self.until_cut_off() => None,
             };
             let Some((start, batch)) = batch else {
                 return Ok(());
@@ -971,6 +1135,9 @@ impl Shared {
     async fn map_watch_remote(self: &Arc<Self>, body: &[u8], send: &mut SendStream) -> Result<()> {
         let name = Blobs::new(body).text()?;
         let mut rx = self.map_watch(name);
+        // Subscribed: an empty frame tells the client so, and its watch() returns
+        // only now, so no change made after that can slip past.
+        transport::put(send, &[]).await?;
         let gone = send.stopped();
         tokio::pin!(gone);
         loop {
@@ -1437,6 +1604,10 @@ impl Shared {
 
     /// Stream the latest snapshot to a follower that is too far behind.
     async fn send_snapshot(self: &Arc<Self>, link: &Link) -> bool {
+        // Not even through others: do not copy out a chunk nobody can take.
+        if link.relaying() && link.relay_failed_recently() {
+            return false;
+        }
         let (snap, term) = {
             let c = self.core();
             (c.snapshot.clone(), c.term)
@@ -1692,6 +1863,10 @@ impl Shared {
     // ------------------------------------------------------------ network
 
     async fn conn(&self, link: &Link) -> Result<Connection> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if crate::faults::blocked(self.me, link.peer.addr) {
+            return Err("blocked by the test".into());
+        }
         if let Some(c) = link.live() {
             return Ok(c);
         }
@@ -1715,9 +1890,9 @@ impl Shared {
         Ok(c)
     }
 
-    /// One request on its own stream. Dialing gets at most RPC_TIMEOUT, so a
-    /// dead peer costs that, not a QUIC handshake timeout and not the whole
-    /// request budget; the request itself gets the rest of `timeout`.
+    /// A request to a peer: directly, or, while the direct path is down,
+    /// through another member that reaches it. Raft does not care which way a
+    /// message travels, only that it is from who it says.
     async fn rpc(
         &self,
         link: &Link,
@@ -1725,6 +1900,105 @@ impl Shared {
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
+        if link.probe_due() {
+            if let Ok(Ok(_)) = tokio::time::timeout(PROBE_TIMEOUT, self.conn(link)).await {
+                link.direct_ok();
+            }
+        }
+        if link.relaying() && relayable(role) {
+            if link.relay_failed_recently() {
+                return Err(format!(
+                    "{} is unreachable, directly and through other members",
+                    link.peer.addr
+                )
+                .into());
+            }
+            let frame = self.rpc_via(link, role, &body, timeout).await;
+            link.relayed(frame.is_ok());
+            return reply(frame?);
+        }
+        let started = Instant::now();
+        match self.rpc_direct(link, role, &body, timeout).await {
+            Ok(frame) => {
+                link.direct_ok();
+                reply(frame)
+            }
+            Err(e) => {
+                link.direct_failed();
+                let left = timeout.saturating_sub(started.elapsed());
+                if !relayable(role) || left < Duration::from_millis(100) {
+                    return Err(e);
+                }
+                let frame = self.rpc_via(link, role, &body, left).await;
+                link.relayed(frame.is_ok());
+                reply(frame.map_err(|r| format!("{e}; through other members: {r}"))?)
+            }
+        }
+    }
+
+    /// Through a member this node reaches directly, best first. Ok: the
+    /// target's own reply frame, whatever it says.
+    async fn rpc_via(
+        &self,
+        target: &Link,
+        role: u8,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let mut via: Vec<Arc<Link>> = self
+            .all_links()
+            .into_iter()
+            .filter(|l| l.peer.addr != target.peer.addr && !l.relaying())
+            .collect();
+        via.sort_by_key(|l| std::cmp::Reverse(l.path().ok));
+        let mut why: crate::Error =
+            format!("no member to reach {} through", target.peer.addr).into();
+        for m in via {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left < Duration::from_millis(100) {
+                break;
+            }
+            let envelope = parts(&[
+                target.peer.addr.to_string().as_bytes(),
+                self.me.to_string().as_bytes(),
+                &(left.as_millis() as u64).to_be_bytes(),
+                &[role],
+                body,
+            ]);
+            match self.rpc_direct(&m, RELAY, &envelope, left).await {
+                Ok(frame) => {
+                    m.direct_ok();
+                    match reply(frame) {
+                        Ok(theirs) => return Ok(theirs),
+                        // `m` is fine; it could not reach the target either.
+                        Err(e) => why = e,
+                    }
+                }
+                Err(e) => {
+                    m.direct_failed();
+                    why = e;
+                }
+            }
+        }
+        Err(why)
+    }
+
+    /// One request on its own stream, returning the raw reply frame. Dialing
+    /// gets at most RPC_TIMEOUT, so a dead peer costs that, not a QUIC
+    /// handshake timeout and not the whole request budget; the request itself
+    /// gets the rest of `timeout`. Err: the request did not get through.
+    async fn rpc_direct(
+        &self,
+        link: &Link,
+        role: u8,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if crate::faults::blocked(self.me, link.peer.addr) {
+            return Err(format!("{} blocked by the test", link.peer.addr).into());
+        }
         let call = async {
             let conn = match tokio::time::timeout(RPC_TIMEOUT.min(timeout), self.conn(link)).await {
                 Ok(c) => c?,
@@ -1732,12 +2006,12 @@ impl Shared {
             };
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&[role]).await?;
-            transport::put(&mut send, &body).await?;
+            transport::put(&mut send, body).await?;
             let _ = send.finish();
             transport::get(&mut recv).await
         };
         match tokio::time::timeout(timeout, call).await {
-            Ok(Ok(out)) => reply(out),
+            Ok(Ok(out)) => Ok(out),
             Ok(Err(e)) => {
                 link.slot().take();
                 Err(e)
@@ -1836,6 +2110,7 @@ impl Shared {
         };
         let frame = match reply {
             Ok(p) => [&[1u8][..], &p].concat(),
+            Err(e) if e.is::<Unavailable>() => [&[2u8][..], e.to_string().as_bytes()].concat(),
             Err(e) => [&[0u8][..], e.to_string().as_bytes()].concat(),
         };
         transport::put(&mut send, &frame).await?;
@@ -1921,6 +2196,65 @@ impl Shared {
         };
         let forged = |claimed: SocketAddr| who.as_ref().is_some_and(|w| !w.contains(&claimed));
         match role {
+            RELAY => {
+                let target: SocketAddr = b.text()?.parse()?;
+                let origin: SocketAddr = b.text()?.parse()?;
+                let ms = b.u64()?;
+                let inner = *b.take()?.first().ok_or("relay without a request")?;
+                let inner_body = b.take()?;
+                if forged(origin) {
+                    return Err("relay origin does not match the caller's certificate".into());
+                }
+                if !relayable(inner) {
+                    return Err(format!("request {inner} cannot be relayed").into());
+                }
+                let link = self
+                    .link(target)
+                    .ok_or_else(|| format!("{target} is not a member here"))?;
+                if link.relaying() && !link.probe_due() {
+                    return Err(format!("{target} is unreachable from {} too", self.me).into());
+                }
+                let body = parts(&[origin.to_string().as_bytes(), &[inner], inner_body]);
+                let timeout = Duration::from_millis(ms).min(DEADLINE);
+                // Hand back the target's frame as it is: the origin reads it.
+                match self.rpc_direct(&link, RELAYED, &body, timeout).await {
+                    Ok(frame) => {
+                        link.direct_ok();
+                        Ok(frame)
+                    }
+                    Err(e) => {
+                        link.direct_failed();
+                        Err(e)
+                    }
+                }
+            }
+            RELAYED => {
+                // A member carried this from `origin`; it checked the origin
+                // against its caller's certificate, and members are trusted to
+                // vote and replicate, so also to carry.
+                let origin: SocketAddr = b.text()?.parse()?;
+                let inner = *b.take()?.first().ok_or("relayed without a request")?;
+                let inner_body = b.take()?.to_vec();
+                if !relayable(inner) {
+                    return Err(format!("request {inner} cannot be relayed").into());
+                }
+                let known = {
+                    let c = self.core();
+                    let trusted = self.trusted.lock().unwrap_or_else(|e| e.into_inner());
+                    c.config
+                        .iter()
+                        .chain(trusted.iter())
+                        .any(|m| m.addr == origin)
+                };
+                if !known {
+                    return Err(format!("relayed from {origin}, not a member").into());
+                }
+                let caller = Caller::Peer(who.as_ref().map(|_| Arc::new(vec![origin])));
+                if inner == JOIN {
+                    return Box::pin(self.handle_join(&caller, &[], &inner_body)).await;
+                }
+                Box::pin(self.dispatch(caller, inner, inner_body)).await
+            }
             VOTE => {
                 let req = VoteReq::decode(&body)?;
                 if forged(req.candidate) {
@@ -2064,6 +2398,241 @@ mod tests {
 
     fn names(n: &[&str]) -> Vec<String> {
         n.iter().map(|s| s.to_string()).collect()
+    }
+
+    // ------------------------------------------- partitions, in process
+
+    // Each test's nodes have their own ports, so tests running at once do
+    // not see each other's cut links.
+    fn block(a: &Shared, b: &Shared) {
+        crate::faults::block(a.me, b.me);
+    }
+
+    fn unblock(a: &Shared, b: &Shared) {
+        crate::faults::unblock(a.me, b.me);
+    }
+
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("not within 20 s: {what}");
+    }
+
+    /// `n` nodes on loopback that all know each other, with a leader.
+    async fn cluster(n: usize, tag: &str) -> Vec<Arc<Shared>> {
+        let addrs: Vec<SocketAddr> = (0..n)
+            .map(|_| {
+                let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                s.local_addr().unwrap()
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("mycelium-node-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut nodes = Vec::new();
+        for (i, a) in addrs.iter().enumerate() {
+            let peers = addrs
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, p)| Peer::local(*p))
+                .collect();
+            nodes.push(
+                start(Config {
+                    bind: *a,
+                    peers,
+                    identity: None,
+                    dir: dir.clone(),
+                    join: None,
+                    allow: None,
+                    snapshot_every: raft::SNAPSHOT_EVERY,
+                    cluster: None,
+                })
+                .unwrap(),
+            );
+        }
+        eventually("a leader", || nodes.iter().any(|s| s.is_leader())).await;
+        nodes
+    }
+
+    async fn write(s: &Arc<Shared>, v: u64) -> Result<u64> {
+        let body = raft::append_body(
+            "x",
+            7,
+            v + 1,
+            raft::Retention::default(),
+            &[&v.to_be_bytes()],
+        );
+        s.append(body, true).await
+    }
+
+    fn len(s: &Shared) -> u64 {
+        s.core().machine.len("x")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_follower_cut_off_from_the_leader_follows_through_another() {
+        let nodes = cluster(3, "relay").await;
+        let l = nodes.iter().position(|s| s.is_leader()).unwrap();
+        let f = (l + 1) % 3;
+        let term = nodes[l].core().term;
+        block(&nodes[l], &nodes[f]);
+        for v in 0..20 {
+            write(&nodes[l], v).await.unwrap();
+        }
+        eventually("the cut-off follower has every entry", || {
+            len(&nodes[f]) == 20
+        })
+        .await;
+        // Its writes reach the leader the same way, the other way round.
+        write(&nodes[f], 20).await.unwrap();
+        eventually("everyone has it", || nodes.iter().all(|s| len(s) == 21)).await;
+        assert!(
+            nodes[l].is_leader() && nodes[l].core().term == term,
+            "and nobody was disrupted"
+        );
+        assert!(nodes[l].link(nodes[f].me).unwrap().relaying());
+        unblock(&nodes[l], &nodes[f]);
+        eventually("the direct path is used again once it is back", || {
+            !nodes[l].link(nodes[f].me).unwrap().relaying()
+        })
+        .await;
+        for s in &nodes {
+            s.shutdown();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_even_split_recovers_through_one_link() {
+        // Four nodes in two halves, neither a majority, rejoined by one link,
+        // with logs left so that without relays no node can win a vote:
+        //   L(+3) - P(+2) - B1(+0) - B2(+0)
+        // P and B1 reach three voters but are refused by the one ahead of
+        // them; L and B2 reach only two. Through relays P (or L) gets three.
+        let nodes = cluster(4, "even-split").await;
+        let l = nodes.iter().position(|s| s.is_leader()).unwrap();
+        let (p, b1, b2) = ((l + 1) % 4, (l + 2) % 4, (l + 3) % 4);
+        write(&nodes[l], 0).await.unwrap();
+        eventually("everyone has the first write", || {
+            nodes.iter().all(|s| len(s) == 1)
+        })
+        .await;
+        let base = nodes[l].core().last_index();
+        // The leader has two seconds before CheckQuorum deposes it.
+        for (a, b) in [(l, b1), (l, b2), (p, b1), (p, b2)] {
+            block(&nodes[a], &nodes[b]);
+        }
+        for v in 1..3 {
+            let s = nodes[l].clone();
+            tokio::spawn(async move { write(&s, v).await });
+        }
+        eventually("P has the two writes too", || {
+            nodes[p].core().last_index() == base + 2
+        })
+        .await;
+        block(&nodes[l], &nodes[p]);
+        let s = nodes[l].clone();
+        tokio::spawn(async move { write(&s, 3).await });
+        eventually("no leader anywhere", || {
+            !nodes.iter().any(|s| s.is_leader())
+        })
+        .await;
+        let lasts: Vec<u64> = [l, p, b1, b2]
+            .iter()
+            .map(|i| nodes[*i].core().last_index())
+            .collect();
+        assert_eq!(
+            lasts,
+            vec![base + 3, base + 2, base, base],
+            "the logs the test needs"
+        );
+        unblock(&nodes[l], &nodes[p]);
+        unblock(&nodes[p], &nodes[b1]);
+        eventually("a leader again", || nodes.iter().any(|s| s.is_leader())).await;
+        let leader = nodes.iter().find(|s| s.is_leader()).unwrap().clone();
+        let at = write(&leader, 4).await.unwrap();
+        assert!(at > 0);
+        eventually("writes commit again", || {
+            nodes.iter().filter(|s| s.core().commit >= base + 4).count() >= 3
+        })
+        .await;
+        for s in &nodes {
+            s.shutdown();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_client_and_its_watch_move_off_a_cut_off_node() {
+        let nodes = cluster(3, "move-off").await;
+        let f = nodes.iter().position(|s| !s.is_leader()).unwrap();
+        let mut order = vec![nodes[f].me];
+        order.extend(nodes.iter().filter(|s| s.me != nodes[f].me).map(|s| s.me));
+        let client = crate::Client::any(order.into_iter().map(Peer::local))
+            .connect()
+            .await
+            .unwrap();
+        let s = client.stream::<u64>("m");
+        assert_eq!(s.append(&0).await.unwrap(), 0);
+        let mut rx = s.watch(0).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(got.unwrap(), Some((0, 0)));
+        // Nothing can reach f now, through anyone; the client still can.
+        for o in nodes.iter().filter(|o| o.me != nodes[f].me) {
+            block(&nodes[f], o);
+        }
+        let t = Instant::now();
+        let idx = tokio::time::timeout(Duration::from_secs(20), s.append(&1)).await;
+        assert_eq!(
+            idx.expect("the write did not hang").unwrap(),
+            1,
+            "it landed elsewhere"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
+        assert_eq!(got.expect("the watch moved on").unwrap(), (1, 1));
+        assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
+        for n in &nodes {
+            n.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn relays_carry_only_member_requests() {
+        let s = Shared::memory();
+        let vote = raft::VoteReq {
+            term: 1,
+            candidate: "10.9.9.9:1".parse().unwrap(),
+            last_index: 0,
+            last_term: 0,
+            pre: false,
+            force: false,
+        }
+        .encode();
+        let from_stranger = parts(&[b"10.9.9.9:1", &[VOTE], &vote]);
+        let r = s.dispatch(Caller::Peer(None), RELAYED, from_stranger).await;
+        assert!(r.unwrap_err().to_string().contains("not a member"));
+        let me = s.me.to_string();
+        for role in [APPEND, RELAY, RELAYED] {
+            let nested = parts(&[me.as_bytes(), &[role], b""]);
+            let r = s.dispatch(Caller::Peer(None), RELAYED, nested).await;
+            assert!(
+                r.unwrap_err().to_string().contains("cannot be relayed"),
+                "{role}"
+            );
+        }
+        let envelope = parts(&[
+            me.as_bytes(),
+            me.as_bytes(),
+            &1000u64.to_be_bytes(),
+            &[RELAY],
+            b"",
+        ]);
+        let r = s.dispatch(Caller::Peer(None), RELAY, envelope).await;
+        assert!(r.unwrap_err().to_string().contains("cannot be relayed"));
+        let r = s.dispatch(Caller::Client(None), RELAY, Vec::new()).await;
+        assert!(r.is_err(), "clients cannot ask for relays");
     }
 
     #[test]
