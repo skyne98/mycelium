@@ -3,5 +3,6 @@ members = [
     "crates/mycelium",
     "crates/myc",
     "crates/mycelium-agents",
+    "crates/mycelium-desktop",
 ]
 resolver = "2"

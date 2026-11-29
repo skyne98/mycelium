@@ -159,7 +159,7 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings as
 errors, the full suite and 500 chaos seeds on every push.
 
 ```text
-cargo test --workspace         61 unit + 59 integration tests, ~25 s
+cargo test --workspace         61 unit + 63 integration tests, ~25 s
 CHAOS_SEEDS=500 cargo test --release -p mycelium --lib chaos
 CHAOS_FROM=500001 CHAOS_SEEDS=500 ...                                          # another range, e.g. one per core
 MYCELIUM_TEST_ADDR=<ip>:<port>=<cert-name> cargo test --release -- --ignored   # 2 cross-machine
@@ -309,4 +309,5 @@ crates/mycelium/src/lib.rs         the public API
 crates/mycelium/examples/01-12     the prototypes that led here, each asserting its own claim
 crates/myc/                        the command line (`myc`)
 crates/mycelium-agents/            multiplayer LLM agent harness, Messages API runner, mesh tools & TUI
+crates/mycelium-desktop/           desktop app directory (`desktop/apps`), control handover, input gate & calloop bridge
 ```
