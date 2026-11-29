@@ -406,16 +406,39 @@ impl Mesh {
     }
 
     async fn accept_loop(self: Arc<Self>, ep: Endpoint, handler: Arc<dyn MeshHandler>) {
-        while let Some(incoming) = ep.accept().await {
+        let mut stop = self.stop.subscribe();
+        loop {
+            let incoming = tokio::select! {
+                _ = stop.changed() => return,
+                inc = ep.accept() => match inc {
+                    Some(i) => i,
+                    None => return,
+                },
+            };
             let h = handler.clone();
+            let mut conn_stop = self.stop.subscribe();
             tokio::spawn(async move {
-                let Ok(conn) = incoming.await else { return };
+                let conn = tokio::select! {
+                    _ = conn_stop.changed() => return,
+                    c = incoming => match c {
+                        Ok(c) => c,
+                        Err(_) => return,
+                    },
+                };
                 let names: Arc<Vec<String>> = Arc::new(transport::caller_names(&conn));
 
                 // Bi-directional streams (Request and Subscribe)
-                let (c_bi, h_bi, n_bi) = (conn.clone(), h.clone(), names.clone());
+                let (c_bi, h_bi, n_bi, mut s_bi) =
+                    (conn.clone(), h.clone(), names.clone(), conn_stop.clone());
                 tokio::spawn(async move {
-                    while let Ok((mut send, mut recv)) = c_bi.accept_bi().await {
+                    loop {
+                        let (mut send, mut recv) = tokio::select! {
+                            _ = s_bi.changed() => return,
+                            r = c_bi.accept_bi() => match r {
+                                Ok(pair) => pair,
+                                Err(_) => return,
+                            },
+                        };
                         let (c, h, n) = (c_bi.clone(), h_bi.clone(), n_bi.clone());
                         tokio::spawn(async move {
                             let mut head = [0u8; 2];
@@ -445,9 +468,17 @@ impl Mesh {
                 });
 
                 // Uni-directional streams (Push)
-                let (c_uni, h_uni, n_uni) = (conn.clone(), h.clone(), names.clone());
+                let (c_uni, h_uni, n_uni, mut s_uni) =
+                    (conn.clone(), h.clone(), names.clone(), conn_stop.clone());
                 tokio::spawn(async move {
-                    while let Ok(mut recv) = c_uni.accept_uni().await {
+                    loop {
+                        let mut recv = tokio::select! {
+                            _ = s_uni.changed() => return,
+                            r = c_uni.accept_uni() => match r {
+                                Ok(r) => r,
+                                Err(_) => return,
+                            },
+                        };
                         let (c, h, n) = (c_uni.clone(), h_uni.clone(), n_uni.clone());
                         tokio::spawn(async move {
                             let mut head = [0u8; 2];
@@ -463,9 +494,16 @@ impl Mesh {
                 });
 
                 // QUIC Datagrams
-                let (c_dg, h_dg, n_dg) = (conn, h, names);
+                let (c_dg, h_dg, n_dg, mut s_dg) = (conn, h, names, conn_stop);
                 tokio::spawn(async move {
-                    while let Ok(dg) = c_dg.read_datagram().await {
+                    loop {
+                        let dg = tokio::select! {
+                            _ = s_dg.changed() => return,
+                            r = c_dg.read_datagram() => match r {
+                                Ok(d) => d,
+                                Err(_) => return,
+                            },
+                        };
                         if let Some((&role, rest)) = dg.split_first() {
                             h_dg.clone().on_datagram(
                                 c_dg.clone(),
@@ -626,10 +664,13 @@ impl Mesh {
             return Ok(c);
         }
         let ep = self.endpoint().ok_or("mesh stopped")?;
-        let c = ep
-            .connect_with(entry.cfg.clone(), entry.info.addr, &entry.info.server_name)?
-            .await
-            .map_err(transport::connect_err)?;
+        let mut stop = self.stop.subscribe();
+        let connecting =
+            ep.connect_with(entry.cfg.clone(), entry.info.addr, &entry.info.server_name)?;
+        let c = tokio::select! {
+            _ = stop.changed() => return Err("mesh stopped".into()),
+            res = connecting => res.map_err(transport::connect_err)?,
+        };
         if self.stopped() {
             return Err("mesh stopped".into());
         }
@@ -908,7 +949,6 @@ impl Mesh {
 
     /// Push a single framed payload to `entry` over a uni-directional stream,
     /// falling back to a one-hop `MESH_RELAY` if direct fails and `allow_relay`.
-    #[allow(dead_code)]
     pub async fn push_once(
         &self,
         entry: &PeerEntry,
@@ -985,7 +1025,6 @@ impl Mesh {
     /// through a member if direct is down and `allow_relay` is set.
     /// Returns `Ok(false)` if the payload exceeds the QUIC datagram MTU (caller
     /// should fall back to a stream).
-    #[allow(dead_code)]
     pub async fn send_datagram(
         &self,
         entry: &PeerEntry,

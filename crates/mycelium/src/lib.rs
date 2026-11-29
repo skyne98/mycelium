@@ -44,6 +44,7 @@ macro_rules! trace {
     };
 }
 
+mod channel;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod faults;
 mod maps;
@@ -53,12 +54,14 @@ mod raft;
 mod transport;
 mod wal;
 
+pub use channel::ChannelEvent;
 pub use maps::MAX_MAP_NAME;
 pub use mesh::{DeviceId, Route};
 pub use transport::{new_secret, Error, Result};
 
 use bincode::config::standard;
 use bytes::Bytes;
+use channel::{ChannelHub, ChannelMode, RawChannelEvent, RawChannelRx, SubLease};
 use mesh::{Mesh, MeshHandler, MeshSubscription, PeerEntry, PeerInfo, RelayMode};
 use node::Shared;
 use quinn::{Connection, RecvStream, SendStream};
@@ -170,7 +173,9 @@ fn key_text<K: Serialize>(key: &K) -> Result<String> {
 /// Lightweight handler for incoming peer-to-peer traffic on a mesh client.
 /// Holds no strong reference to `MeshClient` so dropping the last `Mycelium`
 /// handle tears down the endpoint cleanly.
-struct ClientHandler;
+struct ClientHandler {
+    channels: Arc<ChannelHub>,
+}
 
 impl MeshHandler for ClientHandler {
     fn on_request(
@@ -183,9 +188,13 @@ impl MeshHandler for ClientHandler {
         Box::pin(async move {
             let reply = match role {
                 mesh::MESH_PING => Ok(body),
+                channel::CHAN_PUSH_MSG => self
+                    .channels
+                    .handle_reliable_batch(&body)
+                    .map(|()| Vec::new()),
                 mesh::MESH_RELAYED => {
                     let mut b = Blobs::new(&body);
-                    let res = (|| -> Result<Vec<u8>> {
+                    (|| -> Result<Vec<u8>> {
                         let _origin = b.text()?;
                         let inner = *b.take()?.first().ok_or("mesh relayed without role")?;
                         let inner_body = b.take()?.to_vec();
@@ -194,10 +203,13 @@ impl MeshHandler for ClientHandler {
                         }
                         match inner {
                             mesh::MESH_PING => Ok(inner_body),
+                            channel::CHAN_PUSH_MSG => self
+                                .channels
+                                .handle_reliable_batch(&inner_body)
+                                .map(|()| Vec::new()),
                             _ => Err(format!("unsupported client request {inner}").into()),
                         }
-                    })();
-                    res
+                    })()
                 }
                 _ => Err(format!("unsupported client request {role}").into()),
             };
@@ -225,19 +237,20 @@ impl MeshHandler for ClientHandler {
         self: Arc<Self>,
         _conn: Connection,
         _names: Arc<Vec<String>>,
-        _role: u8,
-        _recv: RecvStream,
+        role: u8,
+        recv: RecvStream,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { self.channels.handle_push(None, role, recv).await })
     }
 
     fn on_datagram(
         self: Arc<Self>,
         _conn: Connection,
         _names: Arc<Vec<String>>,
-        _role: u8,
-        _body: Bytes,
+        role: u8,
+        body: Bytes,
     ) {
+        self.channels.handle_datagram(role, body);
     }
 }
 
@@ -246,6 +259,8 @@ impl MeshHandler for ClientHandler {
 /// through a member.
 struct MeshClient {
     mesh: Arc<Mesh>,
+    channels: Arc<ChannelHub>,
+    server_name: String,
     targets: Vec<DeviceId>,
     /// Index into `targets` of the cluster node currently in use.
     at: std::sync::atomic::AtomicUsize,
@@ -253,6 +268,7 @@ struct MeshClient {
 
 impl Drop for MeshClient {
     fn drop(&mut self) {
+        self.channels.shutdown();
         self.mesh.shutdown();
     }
 }
@@ -441,12 +457,123 @@ impl MeshClient {
             },
         ))
     }
+    /// Like `map_watch`, but holds only a weak reference to `MeshClient` so an
+    /// internal subscription registry watcher never prevents client drop.
+    async fn map_watch_weak(
+        self: &Arc<Self>,
+        name: String,
+    ) -> Result<mpsc::Receiver<(String, Option<Vec<u8>>)>> {
+        let req = parts(&[name.as_bytes()]);
+        let deadline = Instant::now() + node::DEADLINE;
+        let first = loop {
+            match self.open(node::MAP_WATCH, &req, true).await {
+                Ok(o) => break o,
+                Err(e) if Instant::now() + Duration::from_millis(200) > deadline => return Err(e),
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        };
+        let weak = Arc::downgrade(self);
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            let mut first = Some(first);
+            loop {
+                let opened = match first.take() {
+                    Some(o) => Ok(o),
+                    None => match weak.upgrade() {
+                        Some(c) => c.open(node::MAP_WATCH, &req, true).await,
+                        None => return,
+                    },
+                };
+                if let Ok((i, mut sub)) = opened {
+                    loop {
+                        let frame = tokio::select! {
+                            f = transport::get(&mut sub.recv) => f,
+                            _ = tx.closed() => return,
+                        };
+                        let Ok(frame) = frame else {
+                            if let Some(c) = weak.upgrade() {
+                                c.drop_target(i);
+                            }
+                            break;
+                        };
+                        let mut b = Blobs::new(&frame);
+                        let Some(item) = (|| {
+                            let key = b.text().ok()?;
+                            let present = b.take().ok()? == [1];
+                            let v = b.take().ok()?.to_vec();
+                            Some((key, present.then_some(v)))
+                        })() else {
+                            break;
+                        };
+                        if tx.send(item).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    _ = tx.closed() => return,
+                }
+            }
+        });
+        Ok(rx)
+    }
 }
 
 #[derive(Clone)]
 enum Backend {
     Local(Arc<Shared>),
     Remote(Arc<MeshClient>),
+}
+
+enum WeakBackend {
+    Local(std::sync::Weak<Shared>),
+    Remote(std::sync::Weak<MeshClient>),
+}
+
+impl Backend {
+    fn downgrade(&self) -> WeakBackend {
+        match self {
+            Backend::Local(s) => WeakBackend::Local(Arc::downgrade(s)),
+            Backend::Remote(r) => WeakBackend::Remote(Arc::downgrade(r)),
+        }
+    }
+
+    fn channels(&self) -> Arc<ChannelHub> {
+        match self {
+            Backend::Local(s) => s.channels(),
+            Backend::Remote(r) => r.channels.clone(),
+        }
+    }
+
+    fn server_name(&self) -> String {
+        match self {
+            Backend::Local(s) => s.server_name(),
+            Backend::Remote(r) => r.server_name.clone(),
+        }
+    }
+
+    async fn map_watch_weak(
+        &self,
+        name: &str,
+    ) -> Result<mpsc::Receiver<(String, Option<Vec<u8>>)>> {
+        match self {
+            Backend::Local(s) => Ok(s.map_watch(name.to_string())),
+            Backend::Remote(r) => r.map_watch_weak(name.to_string()).await,
+        }
+    }
+}
+
+impl WeakBackend {
+    fn upgrade(&self) -> Option<Backend> {
+        match self {
+            WeakBackend::Local(w) => w.upgrade().map(Backend::Local),
+            WeakBackend::Remote(w) => w.upgrade().map(Backend::Remote),
+        }
+    }
 }
 
 impl Backend {
@@ -875,6 +1002,163 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Map<K, V>
     }
 }
 
+// ------------------------------------------------------------------ channel
+
+/// A live, non-persistent pub/sub channel over the mesh.
+///
+/// Reliable by default (FIFO per publisher; slow subscribers get
+/// `ChannelEvent::Gap(n)` without slowing the publisher). Call `.latest()` for
+/// datagram / latest-only semantics where only the newest value per publisher
+/// is kept.
+pub struct Channel<T> {
+    name: String,
+    fp: u64,
+    db: Mycelium,
+    mode: ChannelMode,
+    capacity: usize,
+    _t: PhantomData<fn() -> T>,
+}
+
+/// Active subscription to a `Channel<T>`. Dropping it unsubscribes and cancels
+/// lease renewal immediately.
+pub struct ChannelReceiver<T> {
+    raw: RawChannelRx,
+    fp: u64,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T: DeserializeOwned> ChannelReceiver<T> {
+    /// Receive the next event (`Message`, `Gap`, or `PublisherClosed`).
+    /// Messages written with a different type tag are skipped.
+    pub async fn recv(&mut self) -> Option<ChannelEvent<T>> {
+        loop {
+            match self.raw.recv().await? {
+                RawChannelEvent::Message(from, bytes) => {
+                    if let Ok(Some(v)) = decode::<T>(self.fp, &bytes) {
+                        return Some(ChannelEvent::Message(from, v));
+                    }
+                }
+                RawChannelEvent::Gap(n) => return Some(ChannelEvent::Gap(n)),
+                RawChannelEvent::PublisherClosed(from) => {
+                    return Some(ChannelEvent::PublisherClosed(from));
+                }
+            }
+        }
+    }
+}
+
+impl<T> Channel<T> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Name the message type explicitly instead of by its Rust type name.
+    pub fn type_tag(mut self, tag: &str) -> Self {
+        self.fp = fingerprint(tag);
+        self
+    }
+
+    /// Switch to latest-only delivery: QUIC datagrams up to ~1 KiB, or a
+    /// drop-oldest stream for larger payloads; newest per publisher wins.
+    pub fn latest(mut self) -> Self {
+        self.mode = ChannelMode::Latest;
+        self
+    }
+
+    /// Set the bounded queue capacity for reliable subscriptions before
+    /// cutting off with `ChannelEvent::Gap`. Default: 256.
+    pub fn capacity(mut self, cap: usize) -> Self {
+        self.capacity = cap.max(1);
+        self
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> Channel<T> {
+    /// Publish a live value to all current subscribers. Nothing is stored.
+    pub async fn publish(&self, value: &T) -> Result<()> {
+        let mesh = self.db.mesh();
+        let hub = self.db.backend.channels();
+        if mesh.is_some() && !hub.is_subs_synced() {
+            let backend = self.db.backend.clone();
+            hub.ensure_subs_synced(async move {
+                // Subscribe before reading entries so no update in between is missed.
+                let rx = backend.map_watch_weak(channel::SUBS_MAP).await?;
+                let entries = backend.map_entries(channel::SUBS_MAP).await?;
+                Ok((entries, rx))
+            })
+            .await?;
+        }
+        let payload = Bytes::from(encode(self.fp, value)?);
+        hub.publish(mesh.as_ref(), &self.name, self.mode, payload)
+            .await
+    }
+
+    /// Subscribe to live messages on this channel. Returns once the
+    /// subscription is registered in `_subs` (for networked participants).
+    pub async fn subscribe(&self) -> Result<ChannelReceiver<T>> {
+        let hub = self.db.backend.channels();
+        let mesh = self.db.mesh();
+        let extra_drop = if let Some(m) = mesh {
+            let key = channel::sub_key(&self.name, &m.id, self.mode);
+            let make_lease = {
+                let channel = self.name.clone();
+                let device = m.id.clone();
+                let addr = m.addr;
+                let server_name = self.db.backend.server_name();
+                let mode = self.mode as u8;
+                move || {
+                    SubLease {
+                        channel: channel.clone(),
+                        device: device.clone(),
+                        addr,
+                        server_name: server_name.clone(),
+                        mode,
+                        expires_ms: channel::now_ms() + channel::LEASE_TTL.as_millis() as u64,
+                    }
+                    .encode()
+                }
+            };
+            self.db
+                .backend
+                .map_set(channel::SUBS_MAP, &key, make_lease())
+                .await?;
+
+            let (unsub_tx, mut unsub_rx) = tokio::sync::oneshot::channel::<()>();
+            let weak = self.db.backend.downgrade();
+            let mut stop = hub.stop_rx();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut unsub_rx => {
+                            if let Some(b) = weak.upgrade() {
+                                let _ = b.map_remove(channel::SUBS_MAP, &key).await;
+                            }
+                            return;
+                        }
+                        _ = stop.changed() => return,
+                        _ = tokio::time::sleep(channel::LEASE_RENEW) => {
+                            let Some(b) = weak.upgrade() else { return };
+                            let _ = b.map_set(channel::SUBS_MAP, &key, make_lease()).await;
+                        }
+                    }
+                }
+            });
+            Some(Box::new(move || {
+                let _ = unsub_tx.send(());
+            }) as Box<dyn FnOnce() + Send>)
+        } else {
+            None
+        };
+
+        let raw = hub.subscribe_local(self.name.clone(), self.mode, self.capacity, extra_drop);
+        Ok(ChannelReceiver {
+            raw,
+            fp: self.fp,
+            _t: PhantomData,
+        })
+    }
+}
+
 // ------------------------------------------------------------------- facade
 
 /// A handle to a node: in this process, or over the network.
@@ -927,6 +1211,17 @@ impl Mycelium {
             name: name.to_string(),
             fp: fingerprint(&type_tag::<V>()),
             db: self.clone(),
+            _t: PhantomData,
+        }
+    }
+
+    pub fn channel<T: Serialize + DeserializeOwned>(&self, name: &str) -> Channel<T> {
+        Channel {
+            name: name.to_string(),
+            fp: fingerprint(&type_tag::<T>()),
+            db: self.clone(),
+            mode: ChannelMode::Reliable,
+            capacity: channel::DEFAULT_CAPACITY,
             _t: PhantomData,
         }
     }
@@ -1187,13 +1482,9 @@ impl Client {
             let me_addr = endpoint.local_addr()?;
             let node_cfg = transport::client_config_cluster(&id, &ca)?;
             let peer_cfg = transport::client_config_cluster_peers(&id, &ca, true)?;
-            let mesh = Mesh::new(
-                DeviceId::from_addr(me_addr),
-                me_addr,
-                endpoint,
-                peer_cfg,
-                self.idle_timeout,
-            );
+            let me_id = DeviceId::from_addr(me_addr);
+            let channels = ChannelHub::new(me_id.clone());
+            let mesh = Mesh::new(me_id, me_addr, endpoint, peer_cfg, self.idle_timeout);
             let mut targets = Vec::with_capacity(self.targets.len());
             for (addr, _) in &self.targets {
                 let peer_id = DeviceId::from_addr(*addr);
@@ -1208,9 +1499,13 @@ impl Client {
                 );
                 targets.push(peer_id);
             }
-            mesh.start_accept(Arc::new(ClientHandler));
+            mesh.start_accept(Arc::new(ClientHandler {
+                channels: channels.clone(),
+            }));
             let client = MeshClient {
                 mesh,
+                channels,
+                server_name: id.name().unwrap_or_else(|| "localhost".into()),
                 targets,
                 at: std::sync::atomic::AtomicUsize::new(0),
             };
@@ -1242,13 +1537,9 @@ impl Client {
         };
         let me_addr = endpoint.local_addr()?;
         let cfg = transport::client_config(verified, identity.as_ref())?;
-        let mesh = Mesh::new(
-            DeviceId::from_addr(me_addr),
-            me_addr,
-            endpoint,
-            cfg.clone(),
-            self.idle_timeout,
-        );
+        let me_id = DeviceId::from_addr(me_addr);
+        let channels = ChannelHub::new(me_id.clone());
+        let mesh = Mesh::new(me_id, me_addr, endpoint, cfg.clone(), self.idle_timeout);
         let mut targets = Vec::with_capacity(self.targets.len());
         for (addr, name) in &self.targets {
             let peer_id = DeviceId::from_addr(*addr);
@@ -1263,9 +1554,16 @@ impl Client {
             );
             targets.push(peer_id);
         }
-        mesh.start_accept(Arc::new(ClientHandler));
+        mesh.start_accept(Arc::new(ClientHandler {
+            channels: channels.clone(),
+        }));
         let client = MeshClient {
             mesh,
+            channels,
+            server_name: identity
+                .as_ref()
+                .and_then(|i| i.name())
+                .unwrap_or_else(|| "localhost".into()),
             targets,
             at: std::sync::atomic::AtomicUsize::new(0),
         };

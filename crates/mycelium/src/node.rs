@@ -4,6 +4,7 @@
 //! Core sits behind a std mutex that is never held across an await. Every
 //! state change bumps `changed`; anything waiting re-checks on a bump.
 
+use crate::channel::ChannelHub;
 use crate::maps::Maps;
 use crate::mesh::{
     self, encode_reply, DeviceId, Mesh, MeshHandler, PeerEntry, PeerInfo, RelayMode,
@@ -126,6 +127,7 @@ pub(crate) struct Shared {
     changed: watch::Sender<u64>,
     disk_kick: Notify,
     mesh: Option<Arc<Mesh>>,
+    channels: Arc<ChannelHub>,
     replicators: Mutex<HashMap<SocketAddr, tokio::task::JoinHandle<()>>>,
     stop: watch::Sender<bool>,
     identity: Option<Identity>,
@@ -336,9 +338,11 @@ impl Shared {
         allow: Option<Vec<String>>,
         cluster: Option<Arc<transport::ClusterCa>>,
     ) -> Arc<Self> {
+        let id = DeviceId::from_addr(me);
         Arc::new(Self {
             me,
-            id: DeviceId::from_addr(me),
+            channels: ChannelHub::new(id.clone()),
+            id,
             core: Mutex::new(core),
             maps,
             map_tx: broadcast::channel(1024).0,
@@ -361,6 +365,17 @@ impl Shared {
 
     pub fn mesh(&self) -> Option<Arc<Mesh>> {
         self.mesh.clone()
+    }
+
+    pub fn channels(&self) -> Arc<ChannelHub> {
+        self.channels.clone()
+    }
+
+    pub fn server_name(&self) -> String {
+        self.identity
+            .as_ref()
+            .and_then(|i| i.name())
+            .unwrap_or_else(|| "localhost".to_string())
     }
 
     /// One process, no sockets, no disk.
@@ -504,6 +519,15 @@ impl Shared {
             let mut c = self.core();
             c.stop("node shut down".into());
             c.release_disk();
+        }
+        self.channels.shutdown();
+        for (_, h) in self
+            .replicators
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+        {
+            h.abort();
         }
         if let Some(m) = &self.mesh {
             m.shutdown();
@@ -1905,6 +1929,10 @@ impl Shared {
             MEMBERS => return Ok(encode_members(&self.members())),
             STATUS => return Ok(encode_status(&self.status())),
             mesh::MESH_PING => return Ok(body),
+            crate::channel::CHAN_PUSH_MSG => {
+                self.channels.handle_reliable_batch(&body)?;
+                return Ok(Vec::new());
+            }
             mesh::MESH_RELAY => {
                 let mesh = self.mesh.as_ref().ok_or("node stopped")?;
                 return mesh.handle_mesh_relay(&body, DEADLINE).await;
@@ -2149,21 +2177,35 @@ impl MeshHandler for Shared {
 
     fn on_push(
         self: Arc<Self>,
-        _conn: Connection,
-        _names: Arc<Vec<String>>,
-        _role: u8,
-        _recv: RecvStream,
+        conn: Connection,
+        names: Arc<Vec<String>>,
+        role: u8,
+        recv: RecvStream,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
-        Box::pin(async { Ok(()) })
+        let loopback = conn.remote_address().ip().is_loopback();
+        let caller = self.caller(&names, loopback);
+        Box::pin(async move {
+            if !self.allowed(&caller) {
+                return Err("this client's certificate is not allowed".into());
+            }
+            self.channels
+                .handle_push(self.mesh.as_ref(), role, recv)
+                .await
+        })
     }
 
     fn on_datagram(
         self: Arc<Self>,
-        _conn: Connection,
-        _names: Arc<Vec<String>>,
-        _role: u8,
-        _body: Bytes,
+        conn: Connection,
+        names: Arc<Vec<String>>,
+        role: u8,
+        body: Bytes,
     ) {
+        let loopback = conn.remote_address().ip().is_loopback();
+        let caller = self.caller(&names, loopback);
+        if self.allowed(&caller) {
+            self.channels.handle_datagram(role, body);
+        }
     }
 }
 

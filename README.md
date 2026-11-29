@@ -159,8 +159,8 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings as
 errors, the full suite and 500 chaos seeds on every push.
 
 ```text
-cargo test                     35 unit + 54 integration tests, ~20 s
-CHAOS_SEEDS=500 cargo test --release --lib chaos
+cargo test --workspace         46 unit + 54 integration tests, ~20 s
+CHAOS_SEEDS=500 cargo test --release -p mycelium --lib chaos
 CHAOS_FROM=500001 CHAOS_SEEDS=500 ...                                          # another range, e.g. one per core
 MYCELIUM_TEST_ADDR=<ip>:<port>=<cert-name> cargo test --release -- --ignored   # 2 cross-machine
 ```
@@ -289,14 +289,19 @@ lost-packet count and RTT.
 ## Layout
 
 ```text
-src/raft.rs        Raft as pure state: no sockets, no tasks, time passed in;
-                   membership, snapshots, transfer, retention live here too
-src/raft/tests.rs  deterministic whole-cluster simulation with safety checks
-src/node.rs        the runtime: elections, replication, snapshots, membership,
-                   ephemeral streams, map watch, gossip, handlers
-src/wal.rs         checksummed log, atomic (term, vote), snapshot files
-src/maps.rs        loro maps, push and pull, snapshots
-src/transport.rs   QUIC, certificates, peer identity, framing
-src/lib.rs         the public API
-examples/01-12     the prototypes that led here, each asserting its own claim
+crates/mycelium/src/raft.rs        Raft as pure state: no sockets, no tasks, time passed in;
+                                   membership, snapshots, transfer, retention live here too
+crates/mycelium/src/raft/tests.rs  deterministic whole-cluster simulation with safety checks
+crates/mycelium/src/mesh/          generalized QUIC mesh: DeviceId peer table, direct/relayed
+                                   routes, idle reaper, datagrams, mycelium/2 ALPN
+crates/mycelium/src/channel.rs     live channels: reliable FIFO streams, latest-only datagrams,
+                                   _subs lease registry, member fan-out
+crates/mycelium/src/node.rs        the runtime: elections, replication, snapshots, membership,
+                                   ephemeral streams, map watch, gossip, handlers
+crates/mycelium/src/wal.rs         checksummed log, atomic (term, vote), snapshot files
+crates/mycelium/src/maps.rs        loro maps, push and pull, snapshots
+crates/mycelium/src/transport.rs   QUIC, certificates, peer identity, framing
+crates/mycelium/src/lib.rs         the public API
+crates/mycelium/examples/01-12     the prototypes that led here, each asserting its own claim
+crates/myc/                        the command line (`myc`)
 ```
