@@ -47,6 +47,7 @@ macro_rules! trace {
 mod channel;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod faults;
+mod identity;
 mod maps;
 mod mesh;
 mod node;
@@ -55,6 +56,11 @@ mod transport;
 mod wal;
 
 pub use channel::ChannelEvent;
+pub use identity::{
+    cert_device_id, colour_for, Device, DeviceKey, DeviceKind, IdentityEvent, IdentityRegistry,
+    IdentitySource, PeerIdentity, TailnetIdentitySource, TailscaledWhois, User, UserId,
+    WhoisClient, WhoisRecord,
+};
 pub use maps::MAX_MAP_NAME;
 pub use mesh::{DeviceId, Route};
 pub use transport::{new_secret, Error, Result};
@@ -260,6 +266,7 @@ impl MeshHandler for ClientHandler {
 struct MeshClient {
     mesh: Arc<Mesh>,
     channels: Arc<ChannelHub>,
+    local_device: std::sync::Mutex<Device>,
     server_name: String,
     targets: Vec<DeviceId>,
     /// Index into `targets` of the cluster node currently in use.
@@ -1258,6 +1265,163 @@ impl Mycelium {
         }
     }
 
+    /// This participant's own `Device` record.
+    pub fn me(&self) -> Device {
+        match &self.backend {
+            Backend::Local(s) => s.local_device(),
+            Backend::Remote(r) => r
+                .local_device
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    fn set_me(&self, dev: Device) {
+        match &self.backend {
+            Backend::Local(s) => s.set_local_device(dev),
+            Backend::Remote(r) => {
+                *r.local_device.lock().unwrap_or_else(|e| e.into_inner()) = dev;
+            }
+        }
+    }
+
+    /// Replay the durable `_identity` stream up to its current linearizable
+    /// length to reconstruct all registered users, devices, and pending
+    /// enrollments.
+    pub async fn identity_registry(&self) -> Result<IdentityRegistry> {
+        let s = self.stream::<IdentityEvent>(identity::IDENTITY_STREAM);
+        let len = s.len().await?;
+        let mut reg = IdentityRegistry::default();
+        if len == 0 {
+            return Ok(reg);
+        }
+        let mut rx = s.watch(0).await?;
+        loop {
+            let Some((idx, ev)) = rx.recv().await else {
+                break;
+            };
+            reg.apply(ev);
+            if idx + 1 >= len {
+                break;
+            }
+        }
+        Ok(reg)
+    }
+
+    /// All devices bound in `_identity`, sorted by device id.
+    pub async fn devices(&self) -> Result<Vec<Device>> {
+        let reg = self.identity_registry().await?;
+        let mut out: Vec<Device> = reg.devices.into_values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    /// All users registered in `_identity`, sorted by user id.
+    pub async fn users(&self) -> Result<Vec<User>> {
+        let reg = self.identity_registry().await?;
+        let mut out: Vec<User> = reg.users.into_values().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
+    }
+
+    /// Register `user` and bind this device in `_identity`, updating `me()`.
+    pub async fn register_identity(
+        &self,
+        user: User,
+        device_name: &str,
+        kind: DeviceKind,
+    ) -> Result<Device> {
+        let dev = Device {
+            id: self.device_id(),
+            user: user.id.clone(),
+            name: device_name.to_string(),
+            kind,
+            platform: identity::current_platform(),
+        };
+        let s = self.stream::<IdentityEvent>(identity::IDENTITY_STREAM);
+        s.append_many(&[
+            IdentityEvent::RegisterUser(user),
+            IdentityEvent::BindDevice(dev.clone()),
+        ])
+        .await?;
+        self.set_me(dev.clone());
+        Ok(dev)
+    }
+
+    /// Request enrollment for this device under `user`, returning a six-digit
+    /// code for an existing device of the same person to approve via
+    /// `approve_device` (or `myc devices approve <code>`).
+    pub async fn request_enrollment(
+        &self,
+        user: UserId,
+        device_name: &str,
+        kind: DeviceKind,
+    ) -> Result<String> {
+        let code = identity::generate_enrollment_code();
+        let dev = Device {
+            id: self.device_id(),
+            user,
+            name: device_name.to_string(),
+            kind,
+            platform: identity::current_platform(),
+        };
+        self.stream::<IdentityEvent>(identity::IDENTITY_STREAM)
+            .append(&IdentityEvent::EnrollmentRequested {
+                code: code.clone(),
+                device: dev.clone(),
+                requested_ms: channel::now_ms(),
+            })
+            .await?;
+        self.set_me(dev);
+        Ok(code)
+    }
+
+    /// Approve a pending six-digit enrollment code from an existing device of
+    /// the same user, binding the new device in `_identity`.
+    pub async fn approve_device(&self, code: &str) -> Result<Device> {
+        let code = code.trim();
+        let reg = self.identity_registry().await?;
+        let pending = reg
+            .pending
+            .get(code)
+            .cloned()
+            .ok_or_else(|| format!("no pending enrollment for code {code}"))?;
+        let approver = self.me();
+        let approver_user = reg
+            .devices
+            .get(&approver.id)
+            .map(|d| d.user.clone())
+            .unwrap_or(approver.user);
+        if approver_user != pending.user {
+            return Err(format!(
+                "device {} belongs to {}, not {}",
+                pending.id, pending.user, approver_user
+            )
+            .into());
+        }
+        let s = self.stream::<IdentityEvent>(identity::IDENTITY_STREAM);
+        s.append_many(&[
+            IdentityEvent::EnrollmentApproved {
+                code: code.to_string(),
+                device_id: pending.id.clone(),
+                user: pending.user.clone(),
+                approved_by: approver.id,
+            },
+            IdentityEvent::BindDevice(pending.clone()),
+        ])
+        .await?;
+        Ok(pending)
+    }
+
+    /// Revoke a bound device in `_identity`.
+    pub async fn revoke_device(&self, id: &DeviceId) -> Result<()> {
+        self.stream::<IdentityEvent>(identity::IDENTITY_STREAM)
+            .append(&IdentityEvent::RevokeDevice(id.clone()))
+            .await?;
+        Ok(())
+    }
+
     /// This participant's listening address on the mesh, if networked.
     pub fn addr(&self) -> Option<SocketAddr> {
         self.mesh().map(|m| m.addr)
@@ -1403,6 +1567,7 @@ pub struct Client {
     tls: Option<(PathBuf, PathBuf)>,
     secret: Option<String>,
     idle_timeout: Duration,
+    device_key: Option<DeviceKey>,
 }
 
 impl Client {
@@ -1413,6 +1578,7 @@ impl Client {
             tls: None,
             secret: None,
             idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
+            device_key: None,
         }
     }
 
@@ -1423,6 +1589,7 @@ impl Client {
             tls: None,
             secret: None,
             idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
+            device_key: None,
         }
     }
 
@@ -1433,6 +1600,7 @@ impl Client {
             tls: None,
             secret: None,
             idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
+            device_key: None,
         }
     }
 
@@ -1465,6 +1633,13 @@ impl Client {
         self
     }
 
+    /// Identify this client with a cryptographic `DeviceKey`: sets its mesh
+    /// `DeviceId` and embeds it in cluster-secret certificates.
+    pub fn with_device_key(mut self, key: DeviceKey) -> Self {
+        self.device_key = Some(key);
+        self
+    }
+
     pub async fn connect(self) -> Result<Mycelium> {
         let first = self.targets.first().ok_or("no address to connect to")?;
         let bind = transport::client_bind_addr(first.0);
@@ -1477,12 +1652,28 @@ impl Client {
                 return Err(format!("{a}: with a secret, nodes are addresses (Peer::new)").into());
             }
             let ca = transport::ClusterCa::from_secret(secret)?;
-            let id = ca.client_identity()?;
+            let extra_sans: Vec<String> = self
+                .device_key
+                .as_ref()
+                .map(|k| vec![k.cert_san()])
+                .unwrap_or_default();
+            let id = ca.client_identity_with_sans(&extra_sans)?;
             let endpoint = transport::server_endpoint_cluster(bind, &id, &ca, &reset_key)?;
             let me_addr = endpoint.local_addr()?;
             let node_cfg = transport::client_config_cluster(&id, &ca)?;
             let peer_cfg = transport::client_config_cluster_peers(&id, &ca, true)?;
-            let me_id = DeviceId::from_addr(me_addr);
+            let me_id = self
+                .device_key
+                .as_ref()
+                .map(DeviceKey::device_id)
+                .unwrap_or_else(|| DeviceId::from_addr(me_addr));
+            let local_device = Device {
+                id: me_id.clone(),
+                user: UserId::from("local"),
+                name: identity::default_device_name(),
+                kind: DeviceKind::Desktop,
+                platform: identity::current_platform(),
+            };
             let channels = ChannelHub::new(me_id.clone());
             let mesh = Mesh::new(me_id, me_addr, endpoint, peer_cfg, self.idle_timeout);
             let mut targets = Vec::with_capacity(self.targets.len());
@@ -1505,6 +1696,7 @@ impl Client {
             let client = MeshClient {
                 mesh,
                 channels,
+                local_device: std::sync::Mutex::new(local_device),
                 server_name: id.name().unwrap_or_else(|| "localhost".into()),
                 targets,
                 at: std::sync::atomic::AtomicUsize::new(0),
@@ -1537,7 +1729,18 @@ impl Client {
         };
         let me_addr = endpoint.local_addr()?;
         let cfg = transport::client_config(verified, identity.as_ref())?;
-        let me_id = DeviceId::from_addr(me_addr);
+        let me_id = self
+            .device_key
+            .as_ref()
+            .map(DeviceKey::device_id)
+            .unwrap_or_else(|| DeviceId::from_addr(me_addr));
+        let local_device = Device {
+            id: me_id.clone(),
+            user: UserId::from("local"),
+            name: identity::default_device_name(),
+            kind: DeviceKind::Desktop,
+            platform: identity::current_platform(),
+        };
         let channels = ChannelHub::new(me_id.clone());
         let mesh = Mesh::new(me_id, me_addr, endpoint, cfg.clone(), self.idle_timeout);
         let mut targets = Vec::with_capacity(self.targets.len());
@@ -1560,6 +1763,7 @@ impl Client {
         let client = MeshClient {
             mesh,
             channels,
+            local_device: std::sync::Mutex::new(local_device),
             server_name: identity
                 .as_ref()
                 .and_then(|i| i.name())
@@ -1573,7 +1777,7 @@ impl Client {
 }
 
 /// Describe a node, then `start` it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Node {
     bind: SocketAddr,
     tls: Option<(PathBuf, PathBuf)>,
@@ -1583,6 +1787,19 @@ pub struct Node {
     allow: Option<Vec<String>>,
     data_dir: PathBuf,
     snapshot_every: u64,
+    device_key: Option<DeviceKey>,
+    identity_source: Option<Arc<dyn IdentitySource>>,
+}
+
+impl std::fmt::Debug for Node {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Node")
+            .field("bind", &self.bind)
+            .field("peers", &self.peers)
+            .field("data_dir", &self.data_dir)
+            .field("device_key", &self.device_key)
+            .finish()
+    }
 }
 
 impl Node {
@@ -1597,6 +1814,8 @@ impl Node {
             allow: None,
             data_dir: default_data_dir(),
             snapshot_every: raft::SNAPSHOT_EVERY,
+            device_key: None,
+            identity_source: None,
         }
     }
 
@@ -1656,6 +1875,21 @@ impl Node {
     /// Snapshot and compact the log after this many entries. Default 10 000.
     pub fn snapshot_every(mut self, entries: u64) -> Self {
         self.snapshot_every = entries.max(1);
+        self
+    }
+
+    /// Identify this node with a cryptographic `DeviceKey` (e.g. from
+    /// `DeviceKey::load_or_create`), embedding its `DeviceId` in cluster
+    /// certificates and mesh headers.
+    pub fn with_device_key(mut self, key: DeviceKey) -> Self {
+        self.device_key = Some(key);
+        self
+    }
+
+    /// Verify every incoming connection against `src` (such as
+    /// `TailnetIdentitySource`), refusing unrecognized peers.
+    pub fn with_identity_source(mut self, src: Arc<dyn IdentitySource>) -> Self {
+        self.identity_source = Some(src);
         self
     }
 
@@ -1728,7 +1962,14 @@ impl Node {
         };
         let identity = match (&self.tls, &cluster) {
             (Some((cert, key)), _) => Some(transport::Identity::load(cert, key)?),
-            (None, Some(ca)) => Some(ca.issue(&transport::node_name(self.bind.ip()))?),
+            (None, Some(ca)) => {
+                let extra_sans: Vec<String> = self
+                    .device_key
+                    .as_ref()
+                    .map(|k| vec![k.cert_san()])
+                    .unwrap_or_default();
+                Some(ca.issue_with_sans(&transport::node_name(self.bind.ip()), &extra_sans)?)
+            }
             (None, None) => None,
         };
         // With a secret, a node's name follows from its address.
@@ -1750,6 +1991,8 @@ impl Node {
             allow: self.allow,
             snapshot_every: self.snapshot_every,
             cluster,
+            device_key: self.device_key,
+            identity_source: self.identity_source,
         })?;
         Ok(Running {
             addr: shared.me,

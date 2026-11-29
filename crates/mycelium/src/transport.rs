@@ -460,9 +460,18 @@ impl ClusterCa {
     }
 
     /// A fresh key and a certificate for `name`, signed by the cluster.
+    #[cfg(test)]
     pub fn issue(&self, name: &str) -> Result<Identity> {
+        self.issue_with_sans(name, &[])
+    }
+
+    /// A fresh key and a certificate for `name` plus additional DNS SANs
+    /// (such as `<device-id>.device.mycelium`), signed by the cluster.
+    pub fn issue_with_sans(&self, name: &str, extra_sans: &[String]) -> Result<Identity> {
         let key = rcgen::KeyPair::generate()?;
-        let mut p = rcgen::CertificateParams::new(vec![name.to_string()])?;
+        let mut sans = vec![name.to_string()];
+        sans.extend_from_slice(extra_sans);
+        let mut p = rcgen::CertificateParams::new(sans)?;
         p.distinguished_name.push(rcgen::DnType::CommonName, name);
         p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![
@@ -476,9 +485,14 @@ impl ClusterCa {
         })
     }
 
+    #[cfg(test)]
     pub fn client_identity(&self) -> Result<Identity> {
+        self.client_identity_with_sans(&[])
+    }
+
+    pub fn client_identity_with_sans(&self, extra_sans: &[String]) -> Result<Identity> {
         let name = format!("{}{CLIENT_SUFFIX}", crate::maps::hex(&random_bytes::<8>()));
-        self.issue(&name)
+        self.issue_with_sans(&name, extra_sans)
     }
 }
 

@@ -106,6 +106,27 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             let node = client(Client::any([peer(&spec)])).connect().await?;
             println!("{}", node.status().await?);
         }
+        Some("devices") => match args.get(2).map(String::as_str) {
+            Some("approve") => {
+                let code = args
+                    .get(3)
+                    .ok_or("usage: myc devices approve <6-digit-code> [addr]")?;
+                let spec = arg(4, "127.0.0.1:7777");
+                let db = client(Client::any([peer(&spec)])).connect().await?;
+                let dev = db.approve_device(code).await?;
+                println!("approved {} ({}) for {}", dev.id, dev.name, dev.user);
+            }
+            _ => {
+                let spec = arg(3, "127.0.0.1:7777");
+                let db = client(Client::any([peer(&spec)])).connect().await?;
+                for d in db.devices().await? {
+                    println!(
+                        "{}  user={}  name={}  kind={:?}  platform={}",
+                        d.id, d.user, d.name, d.kind, d.platform
+                    );
+                }
+            }
+        },
         Some("join") => {
             let specs = if args.len() > 2 {
                 args[2..].to_vec()

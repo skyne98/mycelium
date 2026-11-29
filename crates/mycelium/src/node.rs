@@ -5,6 +5,7 @@
 //! state change bumps `changed`; anything waiting re-checks on a bump.
 
 use crate::channel::ChannelHub;
+use crate::identity::{self, Device, DeviceKey, DeviceKind, IdentitySource, UserId};
 use crate::maps::Maps;
 use crate::mesh::{
     self, encode_reply, DeviceId, Mesh, MeshHandler, PeerEntry, PeerInfo, RelayMode,
@@ -109,6 +110,8 @@ pub(crate) struct Config {
     pub snapshot_every: u64,
     /// A cluster secured by a shared secret: its derived CA.
     pub cluster: Option<Arc<transport::ClusterCa>>,
+    pub device_key: Option<DeviceKey>,
+    pub identity_source: Option<Arc<dyn IdentitySource>>,
 }
 
 /// Memory-only streams: ordered by this node, gone on restart.
@@ -120,6 +123,7 @@ struct Ephemeral {
 pub(crate) struct Shared {
     pub me: SocketAddr,
     pub id: DeviceId,
+    local_device: Mutex<Device>,
     core: Mutex<Core>,
     maps: Maps,
     map_tx: broadcast::Sender<(String, Vec<u8>)>,
@@ -131,6 +135,7 @@ pub(crate) struct Shared {
     replicators: Mutex<HashMap<SocketAddr, tokio::task::JoinHandle<()>>>,
     stop: watch::Sender<bool>,
     identity: Option<Identity>,
+    identity_source: Option<Arc<dyn IdentitySource>>,
     /// Certificates in use: peer requests must carry a member's certificate.
     secure: bool,
     allow: Option<Vec<String>>,
@@ -295,8 +300,13 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
         (None, Some(id)) => transport::client_config(true, Some(id))?,
         _ => transport::client_config(false, None)?,
     };
+    let device_id = cfg
+        .device_key
+        .as_ref()
+        .map(DeviceKey::device_id)
+        .unwrap_or_else(|| DeviceId::from_addr(me));
     let mesh = Mesh::new(
-        DeviceId::from_addr(me),
+        device_id.clone(),
         me,
         endpoint,
         default_peer_cfg,
@@ -304,10 +314,12 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
     );
     let s = Shared::new(
         me,
+        device_id,
         core,
         maps,
         Some(mesh.clone()),
         cfg.identity,
+        cfg.identity_source,
         cfg.allow,
         cfg.cluster,
     );
@@ -329,20 +341,30 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
 }
 
 impl Shared {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         me: SocketAddr,
+        id: DeviceId,
         core: Core,
         maps: Maps,
         mesh: Option<Arc<Mesh>>,
         identity: Option<Identity>,
+        identity_source: Option<Arc<dyn IdentitySource>>,
         allow: Option<Vec<String>>,
         cluster: Option<Arc<transport::ClusterCa>>,
     ) -> Arc<Self> {
-        let id = DeviceId::from_addr(me);
+        let local_device = Device {
+            id: id.clone(),
+            user: UserId::from("local"),
+            name: identity::default_device_name(),
+            kind: DeviceKind::Server,
+            platform: identity::current_platform(),
+        };
         Arc::new(Self {
             me,
             channels: ChannelHub::new(id.clone()),
             id,
+            local_device: Mutex::new(local_device),
             core: Mutex::new(core),
             maps,
             map_tx: broadcast::channel(1024).0,
@@ -354,6 +376,7 @@ impl Shared {
             stop: watch::channel(false).0,
             secure: identity.is_some(),
             identity,
+            identity_source,
             allow,
             cluster,
             incoming: Mutex::new(None),
@@ -361,6 +384,17 @@ impl Shared {
             trusted: Mutex::new(Vec::new()),
             started: Instant::now(),
         })
+    }
+
+    pub fn local_device(&self) -> Device {
+        self.local_device
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_local_device(&self, dev: Device) {
+        *self.local_device.lock().unwrap_or_else(|e| e.into_inner()) = dev;
     }
 
     pub fn mesh(&self) -> Option<Arc<Mesh>> {
@@ -388,7 +422,17 @@ impl Shared {
         }];
         let core =
             Core::new(me, solo, None, Default::default(), Instant::now()).expect("an empty core");
-        let s = Self::new(me, core, Maps::memory(), None, None, None, None);
+        let s = Self::new(
+            me,
+            DeviceId::from_addr(me),
+            core,
+            Maps::memory(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         tokio::spawn(s.clone().elections());
         tokio::spawn(s.clone().snapshots());
         tokio::spawn(s.clone().expiry());
@@ -2123,6 +2167,15 @@ impl Shared {
     }
 }
 
+impl Shared {
+    fn check_identity(&self, conn: &Connection, names: &[String]) -> Result<()> {
+        if let Some(src) = &self.identity_source {
+            src.identify(conn.remote_address(), names)?;
+        }
+        Ok(())
+    }
+}
+
 impl MeshHandler for Shared {
     fn on_request(
         self: Arc<Self>,
@@ -2134,7 +2187,9 @@ impl MeshHandler for Shared {
         let loopback = conn.remote_address().ip().is_loopback();
         let caller = self.caller(&names, loopback);
         Box::pin(async move {
-            let reply = if role == JOIN {
+            let reply = if let Err(e) = self.check_identity(&conn, &names) {
+                Err(e)
+            } else if role == JOIN {
                 self.handle_join(&caller, &names, &body).await
             } else if !self.allowed(&caller) {
                 Err("this client's certificate is not allowed".into())
@@ -2156,6 +2211,12 @@ impl MeshHandler for Shared {
         let loopback = conn.remote_address().ip().is_loopback();
         let caller = self.caller(&names, loopback);
         Box::pin(async move {
+            if let Err(e) = self.check_identity(&conn, &names) {
+                let frame = encode_reply(Err(e));
+                let _ = transport::put(&mut send, &frame).await;
+                let _ = send.finish();
+                return Ok(());
+            }
             if !self.allowed(&caller) {
                 let frame = encode_reply(Err("this client's certificate is not allowed".into()));
                 let _ = transport::put(&mut send, &frame).await;
@@ -2185,6 +2246,7 @@ impl MeshHandler for Shared {
         let loopback = conn.remote_address().ip().is_loopback();
         let caller = self.caller(&names, loopback);
         Box::pin(async move {
+            self.check_identity(&conn, &names)?;
             if !self.allowed(&caller) {
                 return Err("this client's certificate is not allowed".into());
             }
@@ -2203,7 +2265,7 @@ impl MeshHandler for Shared {
     ) {
         let loopback = conn.remote_address().ip().is_loopback();
         let caller = self.caller(&names, loopback);
-        if self.allowed(&caller) {
+        if self.check_identity(&conn, &names).is_ok() && self.allowed(&caller) {
             self.channels.handle_datagram(role, body);
         }
     }
@@ -2293,6 +2355,8 @@ mod tests {
                     allow: None,
                     snapshot_every: raft::SNAPSHOT_EVERY,
                     cluster: None,
+                    device_key: None,
+                    identity_source: None,
                 })
                 .unwrap(),
             );
