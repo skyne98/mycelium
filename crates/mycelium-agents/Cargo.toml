@@ -1,0 +1,17 @@
+[package]
+name = "mycelium-agents"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+mycelium = { path = "../mycelium" }
+rustls = "0.23"
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"

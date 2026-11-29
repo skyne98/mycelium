@@ -159,7 +159,7 @@ CI (`.github/workflows/ci.yml`) runs rustfmt, clippy with warnings as
 errors, the full suite and 500 chaos seeds on every push.
 
 ```text
-cargo test --workspace         60 unit + 54 integration tests, ~20 s
+cargo test --workspace         61 unit + 59 integration tests, ~25 s
 CHAOS_SEEDS=500 cargo test --release -p mycelium --lib chaos
 CHAOS_FROM=500001 CHAOS_SEEDS=500 ...                                          # another range, e.g. one per core
 MYCELIUM_TEST_ADDR=<ip>:<port>=<cert-name> cargo test --release -- --ignored   # 2 cross-machine
@@ -299,6 +299,7 @@ crates/mycelium/src/channel.rs     live channels: reliable FIFO streams, latest-
 crates/mycelium/src/identity.rs    users, devices, Ed25519 DeviceKeys, tailnet whois, _identity enrollment
 crates/mycelium/src/presence.rs    lease-expiring activity, persistent user colours, 120 Hz cursors
 crates/mycelium/src/docs.rs        local-first Loro docs: text, list, counter, nested doc, interest sync
+crates/mycelium/src/secrets.rs     end-to-end sealed secrets (X25519 + ChaCha20-Poly1305)
 crates/mycelium/src/node.rs        the runtime: elections, replication, snapshots, membership,
                                    ephemeral streams, map watch, gossip, handlers
 crates/mycelium/src/wal.rs         checksummed log, atomic (term, vote), snapshot files
@@ -307,4 +308,5 @@ crates/mycelium/src/transport.rs   QUIC, certificates, peer identity, framing
 crates/mycelium/src/lib.rs         the public API
 crates/mycelium/examples/01-12     the prototypes that led here, each asserting its own claim
 crates/myc/                        the command line (`myc`)
+crates/mycelium-agents/            multiplayer LLM agent harness, Messages API runner, mesh tools & TUI
 ```
