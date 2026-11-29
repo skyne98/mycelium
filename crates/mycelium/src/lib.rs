@@ -51,6 +51,7 @@ mod identity;
 mod maps;
 mod mesh;
 mod node;
+mod presence;
 mod raft;
 mod transport;
 mod wal;
@@ -63,6 +64,7 @@ pub use identity::{
 };
 pub use maps::MAX_MAP_NAME;
 pub use mesh::{DeviceId, Route};
+pub use presence::{Activity, Cursor, Here, Presence};
 pub use transport::{new_secret, Error, Result};
 
 use bincode::config::standard;
@@ -1231,6 +1233,12 @@ impl Mycelium {
             capacity: channel::DEFAULT_CAPACITY,
             _t: PhantomData,
         }
+    }
+
+    /// Presence handle for advertising activity, watching online peers, and
+    /// sharing 120 Hz rate-limited cursors.
+    pub fn presence(&self) -> Presence {
+        Presence::new(self.clone())
     }
 
     /// The cluster's members, as the node you talk to sees them.
