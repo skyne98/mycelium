@@ -299,8 +299,11 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<(
     let mut f = File::create(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, dir.join(name))?;
-    File::open(dir)?.sync_all()
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 const CRC_TABLE: [u32; 256] = {
