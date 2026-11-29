@@ -45,6 +45,7 @@ macro_rules! trace {
 }
 
 mod channel;
+mod docs;
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod faults;
 mod identity;
@@ -57,6 +58,7 @@ mod transport;
 mod wal;
 
 pub use channel::ChannelEvent;
+pub use docs::{DocChange, TextDelta, TextOp};
 pub use identity::{
     cert_device_id, colour_for, Device, DeviceKey, DeviceKind, IdentityEvent, IdentityRegistry,
     IdentitySource, PeerIdentity, TailnetIdentitySource, TailscaledWhois, User, UserId,
@@ -70,6 +72,7 @@ pub use transport::{new_secret, Error, Result};
 use bincode::config::standard;
 use bytes::Bytes;
 use channel::{ChannelHub, ChannelMode, RawChannelEvent, RawChannelRx, SubLease};
+use docs::Docs;
 use mesh::{Mesh, MeshHandler, MeshSubscription, PeerEntry, PeerInfo, RelayMode};
 use node::Shared;
 use quinn::{Connection, RecvStream, SendStream};
@@ -268,6 +271,8 @@ impl MeshHandler for ClientHandler {
 struct MeshClient {
     mesh: Arc<Mesh>,
     channels: Arc<ChannelHub>,
+    docs: Arc<Docs>,
+    synced_docs: std::sync::Mutex<std::collections::HashSet<String>>,
     local_device: std::sync::Mutex<Device>,
     server_name: String,
     targets: Vec<DeviceId>,
@@ -277,6 +282,7 @@ struct MeshClient {
 
 impl Drop for MeshClient {
     fn drop(&mut self) {
+        let _ = self.docs.flush();
         self.channels.shutdown();
         self.mesh.shutdown();
     }
@@ -530,6 +536,74 @@ impl MeshClient {
         });
         Ok(rx)
     }
+
+    /// Start (once per doc name) an interest-based `DOC_WATCH` background task
+    /// that keeps this client's local Loro replica synced and survives node
+    /// failover, pushing any local offline edits on reconnect.
+    fn ensure_doc_sync(self: &Arc<Self>, name: &str) {
+        {
+            let mut synced = self.synced_docs.lock().unwrap_or_else(|e| e.into_inner());
+            if !synced.insert(name.to_string()) {
+                return;
+            }
+        }
+        let weak = Arc::downgrade(self);
+        let doc_name = name.to_string();
+        tokio::spawn(async move {
+            loop {
+                let Some(c) = weak.upgrade() else { return };
+                // Push any local offline edits first (best-effort).
+                if let Ok(local_all) = c.docs.export_all(&doc_name) {
+                    if !local_all.is_empty() {
+                        let body = parts(&[doc_name.as_bytes(), &local_all, &[0]]);
+                        let _ = c.call(docs::DOC_PUSH, body).await;
+                    }
+                }
+                let vv = c.docs.version_vector(&doc_name);
+                let req = parts(&[doc_name.as_bytes(), &vv]);
+                let opened = c.open(docs::DOC_WATCH, &req, true).await;
+                drop(c);
+                if let Ok((i, mut sub)) = opened {
+                    loop {
+                        let Ok(frame) = transport::get(&mut sub.recv).await else {
+                            if let Some(c) = weak.upgrade() {
+                                c.drop_target(i);
+                            }
+                            break;
+                        };
+                        let Some(c) = weak.upgrade() else { return };
+                        if c.docs.import(&doc_name, &frame).unwrap_or(false) {
+                            let d = c.docs.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = d.flush();
+                            });
+                        }
+                    }
+                }
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
+
+    async fn sync_doc_now(&self, name: &str) -> Result<()> {
+        let local = self.docs.export_all(name)?;
+        if !local.is_empty() {
+            let body = parts(&[name.as_bytes(), &local, &[0]]);
+            self.call(docs::DOC_PUSH, body).await?;
+        }
+        let vv = self.docs.version_vector(name);
+        let missing = self
+            .call(docs::DOC_PULL, parts(&[name.as_bytes(), &vv]))
+            .await?;
+        if self.docs.import(name, &missing)? {
+            let d = self.docs.clone();
+            let _ = tokio::task::spawn_blocking(move || d.flush()).await;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -555,6 +629,51 @@ impl Backend {
         match self {
             Backend::Local(s) => s.channels(),
             Backend::Remote(r) => r.channels.clone(),
+        }
+    }
+
+    fn docs(&self) -> Arc<Docs> {
+        match self {
+            Backend::Local(s) => s.docs(),
+            Backend::Remote(r) => r.docs.clone(),
+        }
+    }
+
+    fn doc_after_write(&self, name: &str, update: Vec<u8>) {
+        match self {
+            Backend::Local(s) => s.doc_share(name, update),
+            Backend::Remote(r) => {
+                r.ensure_doc_sync(name);
+                let d = r.docs.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _ = d.flush();
+                });
+                if !update.is_empty() {
+                    let weak = Arc::downgrade(r);
+                    let body = parts(&[name.as_bytes(), &update, &[0]]);
+                    tokio::spawn(async move {
+                        if let Some(c) = weak.upgrade() {
+                            let _ = c.call(docs::DOC_PUSH, body).await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn doc_ensure_watch(&self, name: &str) {
+        if let Backend::Remote(r) = self {
+            r.ensure_doc_sync(name);
+        }
+    }
+
+    async fn doc_sync_now(&self, name: &str) -> Result<()> {
+        match self {
+            Backend::Local(_) => Ok(()),
+            Backend::Remote(r) => {
+                r.ensure_doc_sync(name);
+                r.sync_doc_now(name).await
+            }
         }
     }
 
@@ -1168,6 +1287,452 @@ impl<T: Serialize + DeserializeOwned> Channel<T> {
     }
 }
 
+// -------------------------------------------------------- local-first docs
+
+/// Collaborative CRDT text document (`db.text(name)`).
+/// Reads are immediate from the local Loro replica; writes apply locally and
+/// sync in the background.
+pub struct Text {
+    name: String,
+    db: Mycelium,
+}
+
+impl Text {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn insert(&self, pos: usize, s: &str) -> Result<()> {
+        let up = self
+            .db
+            .backend
+            .docs()
+            .text_insert(&self.name, pos, s, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn delete(&self, pos: usize, len: usize) -> Result<()> {
+        let up = self
+            .db
+            .backend
+            .docs()
+            .text_delete(&self.name, pos, len, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn splice(&self, pos: usize, len: usize, s: &str) -> Result<()> {
+        let up =
+            self.db
+                .backend
+                .docs()
+                .text_splice(&self.name, pos, len, s, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    /// Immediate read from the local replica.
+    pub fn get(&self) -> String {
+        self.db.backend.docs().text_get(&self.name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.get().chars().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.get().is_empty()
+    }
+
+    pub fn writer(&self) -> Option<DeviceId> {
+        self.db.backend.docs().writer(&self.name, "t")
+    }
+
+    /// Explicitly push local edits and pull missing updates from the cluster.
+    pub async fn sync(&self) -> Result<()> {
+        self.db.backend.doc_sync_now(&self.name).await
+    }
+
+    /// Watch text changes as `TextDelta { text, ops }`, surviving node failover.
+    pub fn watch(&self) -> mpsc::Receiver<TextDelta> {
+        self.db.backend.doc_ensure_watch(&self.name);
+        let docs = self.db.backend.docs();
+        let name = self.name.clone();
+        let mut sub = docs.subscribe_updates();
+        let mut prev = docs.text_get(&name);
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    r = sub.recv() => r,
+                    _ = tx.closed() => return,
+                };
+                match ev {
+                    Ok((n, _)) if n == name => {}
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+                let next = docs.text_get(&name);
+                if next != prev {
+                    let ops = docs::diff_text(&prev, &next);
+                    prev = next.clone();
+                    if tx.send(TextDelta { text: next, ops }).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+}
+
+/// Collaborative CRDT list (`db.list::<T>(name)`).
+pub struct List<T> {
+    name: String,
+    fp: u64,
+    db: Mycelium,
+    _t: PhantomData<fn() -> T>,
+}
+
+impl<T> List<T> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn type_tag(mut self, tag: &str) -> Self {
+        self.fp = fingerprint(tag);
+        self
+    }
+
+    pub fn writer(&self) -> Option<DeviceId> {
+        self.db.backend.docs().writer(&self.name, "l")
+    }
+
+    pub async fn sync(&self) -> Result<()> {
+        self.db.backend.doc_sync_now(&self.name).await
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> List<T> {
+    pub fn push(&self, value: &T) -> Result<()> {
+        let up = self.db.backend.docs().list_push(
+            &self.name,
+            encode(self.fp, value)?,
+            &self.db.device_id(),
+        )?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn insert(&self, idx: usize, value: &T) -> Result<()> {
+        let up = self.db.backend.docs().list_insert(
+            &self.name,
+            idx,
+            encode(self.fp, value)?,
+            &self.db.device_id(),
+        )?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn remove(&self, idx: usize) -> Result<()> {
+        let up = self
+            .db
+            .backend
+            .docs()
+            .list_remove(&self.name, idx, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn items(&self) -> Vec<T> {
+        self.db
+            .backend
+            .docs()
+            .list_items(&self.name)
+            .into_iter()
+            .filter_map(|b| decode::<T>(self.fp, &b).ok().flatten())
+            .collect()
+    }
+
+    pub fn get(&self, idx: usize) -> Option<T> {
+        self.items().into_iter().nth(idx)
+    }
+
+    pub fn len(&self) -> usize {
+        self.items().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn watch(&self) -> mpsc::Receiver<Vec<T>>
+    where
+        T: PartialEq + Send + 'static,
+    {
+        self.db.backend.doc_ensure_watch(&self.name);
+        let docs = self.db.backend.docs();
+        let name = self.name.clone();
+        let fp = self.fp;
+        let mut sub = docs.subscribe_updates();
+        let decode_all = move |d: &Docs| -> Vec<T> {
+            d.list_items(&name)
+                .into_iter()
+                .filter_map(|b| decode::<T>(fp, &b).ok().flatten())
+                .collect()
+        };
+        let mut prev = decode_all(&docs);
+        let watch_name = self.name.clone();
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    r = sub.recv() => r,
+                    _ = tx.closed() => return,
+                };
+                match ev {
+                    Ok((n, _)) if n == watch_name => {}
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+                let next = decode_all(&docs);
+                if next != prev {
+                    prev = docs
+                        .list_items(&watch_name)
+                        .into_iter()
+                        .filter_map(|b| decode::<T>(fp, &b).ok().flatten())
+                        .collect();
+                    if tx.send(next).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+}
+
+/// Collaborative CRDT counter (`db.counter(name)`).
+pub struct Counter {
+    name: String,
+    db: Mycelium,
+}
+
+impl Counter {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn inc(&self, delta: i64) -> Result<()> {
+        let up = self
+            .db
+            .backend
+            .docs()
+            .counter_inc(&self.name, delta, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn dec(&self, delta: i64) -> Result<()> {
+        self.inc(-delta)
+    }
+
+    pub fn value(&self) -> i64 {
+        self.db.backend.docs().counter_value(&self.name)
+    }
+
+    pub fn writer(&self) -> Option<DeviceId> {
+        self.db.backend.docs().writer(&self.name, "c")
+    }
+
+    pub async fn sync(&self) -> Result<()> {
+        self.db.backend.doc_sync_now(&self.name).await
+    }
+
+    pub fn watch(&self) -> mpsc::Receiver<i64> {
+        self.db.backend.doc_ensure_watch(&self.name);
+        let docs = self.db.backend.docs();
+        let name = self.name.clone();
+        let mut sub = docs.subscribe_updates();
+        let mut prev = docs.counter_value(&name);
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    r = sub.recv() => r,
+                    _ = tx.closed() => return,
+                };
+                match ev {
+                    Ok((n, _)) if n == name => {}
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+                let next = docs.counter_value(&name);
+                if next != prev {
+                    prev = next;
+                    if tx.send(next).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        rx
+    }
+}
+
+/// Local-first structured Loro document (`db.doc(name)`) supporting typed keys,
+/// nested maps and text, per-key writer tracking, and failover-safe watches
+/// that diff local state to catch missed updates and deletions.
+pub struct Doc {
+    name: String,
+    db: Mycelium,
+}
+
+impl Doc {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn set<V: Serialize>(&self, key: &str, value: &V) -> Result<()> {
+        let fp = fingerprint(&type_tag::<V>());
+        self.set_raw(key, encode(fp, value)?)
+    }
+
+    pub fn get<V: DeserializeOwned>(&self, key: &str) -> Option<V> {
+        let fp = fingerprint(&type_tag::<V>());
+        let bytes = self.get_raw(key)?;
+        decode::<V>(fp, &bytes).ok().flatten()
+    }
+
+    pub fn set_raw(&self, key: &str, val: Vec<u8>) -> Result<()> {
+        let up = self
+            .db
+            .backend
+            .docs()
+            .map_set(&self.name, key, val, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn remove(&self, key: &str) -> Result<()> {
+        let up = self
+            .db
+            .backend
+            .docs()
+            .map_remove(&self.name, key, &self.db.device_id())?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn get_raw(&self, key: &str) -> Option<Vec<u8>> {
+        self.db.backend.docs().map_get(&self.name, key)
+    }
+
+    pub fn entries_raw(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        self.db.backend.docs().map_entries(&self.name)
+    }
+
+    pub fn set_nested<V: Serialize>(&self, sub_map: &str, key: &str, value: &V) -> Result<()> {
+        let fp = fingerprint(&type_tag::<V>());
+        let up = self.db.backend.docs().nested_map_set(
+            &self.name,
+            sub_map,
+            key,
+            encode(fp, value)?,
+            &self.db.device_id(),
+        )?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn get_nested<V: DeserializeOwned>(&self, sub_map: &str, key: &str) -> Option<V> {
+        let fp = fingerprint(&type_tag::<V>());
+        let bytes = self
+            .db
+            .backend
+            .docs()
+            .nested_map_get(&self.name, sub_map, key)?;
+        decode::<V>(fp, &bytes).ok().flatten()
+    }
+
+    pub fn insert_nested_text(&self, field: &str, pos: usize, s: &str) -> Result<()> {
+        let up = self.db.backend.docs().nested_text_insert(
+            &self.name,
+            field,
+            pos,
+            s,
+            &self.db.device_id(),
+        )?;
+        self.db.backend.doc_after_write(&self.name, up);
+        Ok(())
+    }
+
+    pub fn get_nested_text(&self, field: &str) -> String {
+        self.db.backend.docs().nested_text_get(&self.name, field)
+    }
+
+    /// The `DeviceId` that last wrote `key` (or `"sub_map/key"` for nested maps).
+    pub fn writer(&self, key: &str) -> Option<DeviceId> {
+        self.db.backend.docs().writer(&self.name, key)
+    }
+
+    pub async fn sync(&self) -> Result<()> {
+        self.db.backend.doc_sync_now(&self.name).await
+    }
+
+    /// Watch top-level key changes and deletions. On reconnect/failover, the
+    /// local replica imports missed updates and diffs against the previous
+    /// snapshot, so missed deletions are emitted too.
+    pub fn watch(&self) -> mpsc::Receiver<DocChange> {
+        self.db.backend.doc_ensure_watch(&self.name);
+        let docs = self.db.backend.docs();
+        let name = self.name.clone();
+        let mut sub = docs.subscribe_updates();
+        let mut prev = docs.map_entries(&name);
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            loop {
+                let ev = tokio::select! {
+                    r = sub.recv() => r,
+                    _ = tx.closed() => return,
+                };
+                match ev {
+                    Ok((n, _)) if n == name => {}
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+                let after = docs.map_entries(&name);
+                let mut keys: Vec<String> = prev
+                    .keys()
+                    .chain(after.keys())
+                    .filter(|k| prev.get(*k) != after.get(*k))
+                    .cloned()
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                for k in keys {
+                    let change = DocChange {
+                        value: after.get(&k).cloned(),
+                        writer: docs.writer(&name, &k),
+                        key: k,
+                    };
+                    if tx.send(change).await.is_err() {
+                        return;
+                    }
+                }
+                prev = after;
+            }
+        });
+        rx
+    }
+}
+
 // ------------------------------------------------------------------- facade
 
 /// A handle to a node: in this process, or over the network.
@@ -1239,6 +1804,45 @@ impl Mycelium {
     /// sharing 120 Hz rate-limited cursors.
     pub fn presence(&self) -> Presence {
         Presence::new(self.clone())
+    }
+
+    /// Local-first collaborative CRDT text document.
+    pub fn text(&self, name: &str) -> Text {
+        self.backend.doc_ensure_watch(name);
+        Text {
+            name: name.to_string(),
+            db: self.clone(),
+        }
+    }
+
+    /// Local-first collaborative CRDT list.
+    pub fn list<T: Serialize + DeserializeOwned>(&self, name: &str) -> List<T> {
+        self.backend.doc_ensure_watch(name);
+        List {
+            name: name.to_string(),
+            fp: fingerprint(&type_tag::<T>()),
+            db: self.clone(),
+            _t: PhantomData,
+        }
+    }
+
+    /// Local-first collaborative CRDT counter.
+    pub fn counter(&self, name: &str) -> Counter {
+        self.backend.doc_ensure_watch(name);
+        Counter {
+            name: name.to_string(),
+            db: self.clone(),
+        }
+    }
+
+    /// Local-first structured CRDT document (typed keys, nested maps/text,
+    /// writer attribution, and failover-safe watches).
+    pub fn doc(&self, name: &str) -> Doc {
+        self.backend.doc_ensure_watch(name);
+        Doc {
+            name: name.to_string(),
+            db: self.clone(),
+        }
     }
 
     /// The cluster's members, as the node you talk to sees them.
@@ -1576,6 +2180,7 @@ pub struct Client {
     secret: Option<String>,
     idle_timeout: Duration,
     device_key: Option<DeviceKey>,
+    cache_dir: Option<PathBuf>,
 }
 
 impl Client {
@@ -1587,6 +2192,7 @@ impl Client {
             secret: None,
             idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
             device_key: None,
+            cache_dir: None,
         }
     }
 
@@ -1598,6 +2204,7 @@ impl Client {
             secret: None,
             idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
             device_key: None,
+            cache_dir: None,
         }
     }
 
@@ -1609,6 +2216,7 @@ impl Client {
             secret: None,
             idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
             device_key: None,
+            cache_dir: None,
         }
     }
 
@@ -1648,10 +2256,20 @@ impl Client {
         self
     }
 
+    /// Persist this client's local-first Loro doc replicas under `dir`.
+    pub fn with_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
+    }
+
     pub async fn connect(self) -> Result<Mycelium> {
         let first = self.targets.first().ok_or("no address to connect to")?;
         let bind = transport::client_bind_addr(first.0);
         let reset_key = transport::reset_key(None)?;
+        let docs = match &self.cache_dir {
+            Some(dir) => Docs::open(dir.clone())?,
+            None => Docs::memory(),
+        };
         if let Some(secret) = &self.secret {
             if self.tls.is_some() {
                 return Err("Client::with_secret or Client::with_tls, not both".into());
@@ -1704,6 +2322,8 @@ impl Client {
             let client = MeshClient {
                 mesh,
                 channels,
+                docs,
+                synced_docs: std::sync::Mutex::new(std::collections::HashSet::new()),
                 local_device: std::sync::Mutex::new(local_device),
                 server_name: id.name().unwrap_or_else(|| "localhost".into()),
                 targets,
@@ -1771,6 +2391,8 @@ impl Client {
         let client = MeshClient {
             mesh,
             channels,
+            docs,
+            synced_docs: std::sync::Mutex::new(std::collections::HashSet::new()),
             local_device: std::sync::Mutex::new(local_device),
             server_name: identity
                 .as_ref()

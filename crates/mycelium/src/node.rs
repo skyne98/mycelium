@@ -5,6 +5,7 @@
 //! state change bumps `changed`; anything waiting re-checks on a bump.
 
 use crate::channel::ChannelHub;
+use crate::docs::{self, Docs};
 use crate::identity::{self, Device, DeviceKey, DeviceKind, IdentitySource, UserId};
 use crate::maps::Maps;
 use crate::mesh::{
@@ -75,6 +76,8 @@ fn relayable(role: u8) -> bool {
             | PROPOSE
             | JOIN
             | LEAVE
+            | docs::DOC_PUSH
+            | docs::DOC_VERSIONS
     )
 }
 
@@ -126,6 +129,7 @@ pub(crate) struct Shared {
     local_device: Mutex<Device>,
     core: Mutex<Core>,
     maps: Maps,
+    docs: Arc<Docs>,
     map_tx: broadcast::Sender<(String, Vec<u8>)>,
     ephemeral: Mutex<Ephemeral>,
     changed: watch::Sender<u64>,
@@ -282,6 +286,7 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
     let dir = node_dir(&cfg.dir, me);
     let (wal, loaded) = Wal::open(&dir.join("raft"))?;
     let maps = Maps::open(dir.join("maps"))?;
+    let docs = Docs::open(dir.join("docs"))?;
     let bootstrap = if cfg.join.is_some() {
         Vec::new()
     } else {
@@ -317,6 +322,7 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
         device_id,
         core,
         maps,
+        docs,
         Some(mesh.clone()),
         cfg.identity,
         cfg.identity_source,
@@ -347,6 +353,7 @@ impl Shared {
         id: DeviceId,
         core: Core,
         maps: Maps,
+        docs: Arc<Docs>,
         mesh: Option<Arc<Mesh>>,
         identity: Option<Identity>,
         identity_source: Option<Arc<dyn IdentitySource>>,
@@ -367,6 +374,7 @@ impl Shared {
             local_device: Mutex::new(local_device),
             core: Mutex::new(core),
             maps,
+            docs,
             map_tx: broadcast::channel(1024).0,
             ephemeral: Mutex::new(Ephemeral::default()),
             changed: watch::channel(0).0,
@@ -384,6 +392,10 @@ impl Shared {
             trusted: Mutex::new(Vec::new()),
             started: Instant::now(),
         })
+    }
+
+    pub fn docs(&self) -> Arc<Docs> {
+        self.docs.clone()
     }
 
     pub fn local_device(&self) -> Device {
@@ -427,6 +439,7 @@ impl Shared {
             DeviceId::from_addr(me),
             core,
             Maps::memory(),
+            Docs::memory(),
             None,
             None,
             None,
@@ -577,6 +590,7 @@ impl Shared {
             m.shutdown();
         }
         let _ = self.maps.flush();
+        let _ = self.docs.flush();
         self.bump();
     }
 
@@ -1138,6 +1152,81 @@ impl Shared {
         }
     }
 
+    /// Push a local doc update to voting members (for durability) and flush to
+    /// local disk. Interested subscribers receive it via `doc_watch_remote`.
+    pub fn doc_share(self: &Arc<Self>, name: &str, update: Vec<u8>) {
+        if update.is_empty() {
+            return;
+        }
+        let body = parts(&[name.as_bytes(), &update, &[1]]);
+        let voters: Vec<SocketAddr> = self
+            .core()
+            .config
+            .iter()
+            .filter(|m| m.voter && m.addr != self.me)
+            .map(|m| m.addr)
+            .collect();
+        for l in self.all_links() {
+            if !voters.contains(&l.info.addr) {
+                continue;
+            }
+            let (s, body) = (self.clone(), body.clone());
+            tokio::spawn(async move {
+                let _ = s.rpc(&l, docs::DOC_PUSH, body, RPC_TIMEOUT).await;
+            });
+        }
+        let s = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = s.docs.flush();
+        });
+    }
+
+    async fn doc_watch_remote(self: &Arc<Self>, body: &[u8], send: &mut SendStream) -> Result<()> {
+        let mut b = Blobs::new(body);
+        let name = b.text()?;
+        let client_vv = b.take()?.to_vec();
+        // Subscribe BEFORE exporting missing updates so nothing slips between.
+        let mut rx = self.docs.subscribe_updates();
+        self.docs.add_interest(&name);
+        struct InterestGuard(Arc<Docs>, String);
+        impl Drop for InterestGuard {
+            fn drop(&mut self) {
+                self.0.remove_interest(&self.1);
+            }
+        }
+        let _guard = InterestGuard(self.docs.clone(), name.clone());
+
+        // Ack: subscribed.
+        transport::put(send, &[]).await?;
+        let initial = self.docs.export_missing(&name, &client_vv)?;
+        if !initial.is_empty() {
+            transport::put(send, &initial).await?;
+        }
+        let gone = send.stopped();
+        tokio::pin!(gone);
+        let mut stop = self.stop.subscribe();
+        loop {
+            let ev = tokio::select! {
+                r = rx.recv() => r,
+                _ = &mut gone => return Ok(()),
+                _ = stop.changed() => return Ok(()),
+            };
+            match ev {
+                Ok((n, up)) if n == name && !up.is_empty() => {
+                    transport::put(send, &up).await?;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let full = self.docs.export_all(&name)?;
+                    if !full.is_empty() {
+                        transport::put(send, &full).await?;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            }
+        }
+    }
+
     /// Anti-entropy: pull whatever a push missed, and snapshot to disk.
     async fn gossip(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
@@ -1157,9 +1246,26 @@ impl Shared {
                         }
                     }
                 }
+                if let Ok(missing_docs) = self
+                    .rpc(
+                        &l,
+                        docs::DOC_VERSIONS,
+                        self.docs.all_versions(),
+                        RPC_TIMEOUT,
+                    )
+                    .await
+                {
+                    let _ = self.docs.import_all(&missing_docs);
+                }
             }
             let s = self.clone();
-            if let Ok(failed) = tokio::task::spawn_blocking(move || s.maps.flush()).await {
+            if let Ok(failed) = tokio::task::spawn_blocking(move || {
+                let f = s.maps.flush();
+                let _ = s.docs.flush();
+                f
+            })
+            .await
+            {
                 for (name, e) in failed {
                     trace!("{} could not save map {name:?}: {e}", self.me);
                 }
@@ -1977,6 +2083,29 @@ impl Shared {
                 self.channels.handle_reliable_batch(&body)?;
                 return Ok(Vec::new());
             }
+            docs::DOC_PUSH => {
+                let name = b.text()?;
+                let update = b.take()?.to_vec();
+                let from_peer = !b.is_empty() && b.take()? == [1];
+                let changed = self.docs.import(&name, &update)?;
+                if changed && !from_peer {
+                    self.doc_share(&name, update);
+                } else if changed {
+                    let s = self.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = s.docs.flush();
+                    });
+                }
+                return Ok(Vec::new());
+            }
+            docs::DOC_PULL => {
+                let name = b.text()?;
+                let vv = b.take()?;
+                return self.docs.export_missing(&name, vv);
+            }
+            docs::DOC_VERSIONS => {
+                return self.docs.all_missing(&body);
+            }
             mesh::MESH_RELAY => {
                 let mesh = self.mesh.as_ref().ok_or("node stopped")?;
                 return mesh.handle_mesh_relay(&body, DEADLINE).await;
@@ -2226,6 +2355,7 @@ impl MeshHandler for Shared {
             match role {
                 FOLLOW => self.follow_remote(&body, &mut send).await,
                 MAP_WATCH => self.map_watch_remote(&body, &mut send).await,
+                docs::DOC_WATCH => self.doc_watch_remote(&body, &mut send).await,
                 _ => {
                     let frame = encode_reply(Err(format!("unknown subscription {role}").into()));
                     let _ = transport::put(&mut send, &frame).await;
