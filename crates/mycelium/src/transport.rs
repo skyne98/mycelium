@@ -27,6 +27,9 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// Largest frame accepted from the wire.
 pub(crate) const MAX_FRAME: usize = 64 << 20;
 
+/// Wire protocol version negotiated via TLS ALPN.
+pub(crate) const PROTOCOL_VERSION: &str = "mycelium/2";
+
 pub(crate) fn install_crypto() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
@@ -38,6 +41,9 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn transport_config() -> TransportConfig {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(1024));
+    t.max_concurrent_uni_streams(VarInt::from_u32(1024));
+    t.datagram_receive_buffer_size(Some(65536));
+    t.datagram_send_buffer_size(65536);
     // Tailnet paths are tens of milliseconds, not quinn's 333 ms guess. This
     // also shortens the drain after close, so a restart finds its port free.
     t.initial_rtt(Duration::from_millis(100));
@@ -46,6 +52,54 @@ fn transport_config() -> TransportConfig {
     t.keep_alive_interval(Some(Duration::from_secs(1)));
     t.max_idle_timeout(Duration::from_secs(5).try_into().ok());
     t
+}
+
+/// Turn a QUIC connection error into a clear protocol-mismatch message when
+/// ALPN negotiation rejected the peer's version.
+pub(crate) fn connect_err(e: quinn::ConnectionError) -> Error {
+    let is_alpn = match &e {
+        quinn::ConnectionError::ConnectionClosed(c) => {
+            u64::from(c.error_code) == 0x178
+                || String::from_utf8_lossy(&c.reason)
+                    .to_ascii_lowercase()
+                    .contains("application protocol")
+        }
+        quinn::ConnectionError::TransportError(t) => {
+            t.code == quinn_proto::TransportErrorCode::crypto(120)
+                || t.reason
+                    .to_ascii_lowercase()
+                    .contains("application protocol")
+        }
+        _ => false,
+    };
+    if is_alpn
+        || e.to_string()
+            .to_ascii_lowercase()
+            .contains("application protocol")
+    {
+        format!("protocol mismatch: this node speaks {PROTOCOL_VERSION} ({e})").into()
+    } else {
+        e.into()
+    }
+}
+
+/// Ephemeral bind address in the right address family for a mesh participant
+/// dialing `target`. Uses loopback when `target` is loopback so `local_addr()`
+/// is directly dialable on both Linux and Windows.
+pub(crate) fn client_bind_addr(target: SocketAddr) -> SocketAddr {
+    if target.is_ipv6() {
+        if target.ip().is_loopback() {
+            "[::1]:0"
+        } else {
+            "[::]:0"
+        }
+    } else if target.ip().is_loopback() {
+        "127.0.0.1:0"
+    } else {
+        "0.0.0.0:0"
+    }
+    .parse()
+    .expect("valid bind addr")
 }
 
 /// This node's certificate chain and key.
@@ -131,10 +185,12 @@ pub(crate) fn reset_key(dir: Option<&Path>) -> Result<[u8; 32]> {
 const RESET_KEY: &str = "quic-reset-key";
 
 fn server(
-    crypto: rustls::ServerConfig,
+    mut crypto: rustls::ServerConfig,
     bind: SocketAddr,
     reset_key: &[u8; 32],
+    alpn: &str,
 ) -> Result<Endpoint> {
+    crypto.alpn_protocols = vec![alpn.as_bytes().to_vec()];
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)?;
     let mut cfg = ServerConfig::with_crypto(Arc::new(quic));
     cfg.transport_config(Arc::new(transport_config()));
@@ -172,11 +228,19 @@ pub(crate) fn server_endpoint_cert(
     let crypto = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(id.certs.clone(), id.key.clone_key())?;
-    server(crypto, bind, reset_key)
+    server(crypto, bind, reset_key, PROTOCOL_VERSION)
 }
 
 /// Self-signed, unverified. Only for loopback; callers enforce that.
 pub(crate) fn server_endpoint_local(bind: SocketAddr, reset_key: &[u8; 32]) -> Result<Endpoint> {
+    server_endpoint_local_alpn(bind, reset_key, PROTOCOL_VERSION)
+}
+
+pub(crate) fn server_endpoint_local_alpn(
+    bind: SocketAddr,
+    reset_key: &[u8; 32],
+    alpn: &str,
+) -> Result<Endpoint> {
     install_crypto();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
     let der = cert.cert.der().clone();
@@ -184,14 +248,22 @@ pub(crate) fn server_endpoint_local(bind: SocketAddr, reset_key: &[u8; 32]) -> R
     let crypto = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![der], key.into())?;
-    server(crypto, bind, reset_key)
+    server(crypto, bind, reset_key, alpn)
 }
 
 /// `verified`: check the server against the system roots, and present `id` if
 /// given. Otherwise accept any server, which callers allow on loopback only.
 pub(crate) fn client_config(verified: bool, id: Option<&Identity>) -> Result<ClientConfig> {
+    client_config_alpn(verified, id, PROTOCOL_VERSION)
+}
+
+pub(crate) fn client_config_alpn(
+    verified: bool,
+    id: Option<&Identity>,
+    alpn: &str,
+) -> Result<ClientConfig> {
     install_crypto();
-    let inner = if verified {
+    let mut inner = if verified {
         let b = rustls::ClientConfig::builder().with_root_certificates(system_roots()?);
         match id {
             Some(id) => b.with_client_auth_cert(id.certs.clone(), id.key.clone_key())?,
@@ -203,6 +275,7 @@ pub(crate) fn client_config(verified: bool, id: Option<&Identity>) -> Result<Cli
             .with_custom_certificate_verifier(Arc::new(SkipVerify(provider())))
             .with_no_client_auth()
     };
+    inner.alpn_protocols = vec![alpn.as_bytes().to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(
         inner,
     )?));
@@ -211,14 +284,9 @@ pub(crate) fn client_config(verified: bool, id: Option<&Identity>) -> Result<Cli
 }
 
 /// A dial-only endpoint in the right address family.
+#[allow(dead_code)]
 pub(crate) fn client_endpoint(target: SocketAddr) -> Result<Endpoint> {
-    let any: SocketAddr = if target.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    }
-    .parse()?;
-    Ok(Endpoint::client(any)?)
+    Ok(Endpoint::client(client_bind_addr(target))?)
 }
 
 /// DNS names on the caller's certificate. Only root-verified certificates
@@ -430,20 +498,32 @@ pub(crate) fn server_endpoint_cluster(
     let crypto = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(id.certs.clone(), id.key.clone_key())?;
-    server(crypto, bind, reset_key)
+    server(crypto, bind, reset_key, PROTOCOL_VERSION)
 }
 
 /// Presents `id`, and accepts any node of the cluster: they are trusted
 /// alike, and a node checks who its caller is on its own side.
 pub(crate) fn client_config_cluster(id: &Identity, ca: &ClusterCa) -> Result<ClientConfig> {
+    client_config_cluster_peers(id, ca, false)
+}
+
+/// Like `client_config_cluster`, optionally also accepting client-signed
+/// cluster participants (for peer-to-peer mesh traffic between clients).
+pub(crate) fn client_config_cluster_peers(
+    id: &Identity,
+    ca: &ClusterCa,
+    allow_clients: bool,
+) -> Result<ClientConfig> {
     install_crypto();
-    let inner = rustls::ClientConfig::builder()
+    let mut inner = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(ClusterNodes {
             roots: ca.roots.clone(),
             provider: provider(),
+            allow_clients,
         }))
         .with_client_auth_cert(id.certs.clone(), id.key.clone_key())?;
+    inner.alpn_protocols = vec![PROTOCOL_VERSION.as_bytes().to_vec()];
     let mut cfg = ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(
         inner,
     )?));
@@ -451,11 +531,13 @@ pub(crate) fn client_config_cluster(id: &Identity, ca: &ClusterCa) -> Result<Cli
     Ok(cfg)
 }
 
-/// A server is fine if the cluster signed its certificate, for a node name.
+/// A server is fine if the cluster signed its certificate, for a node name
+/// (or a client name when `allow_clients` is set).
 #[derive(Debug)]
 struct ClusterNodes {
     roots: Arc<RootCertStore>,
     provider: Arc<rustls::crypto::CryptoProvider>,
+    allow_clients: bool,
 }
 
 impl rustls::client::danger::ServerCertVerifier for ClusterNodes {
@@ -477,7 +559,7 @@ impl rustls::client::danger::ServerCertVerifier for ClusterNodes {
         )?;
         if !dns_names(end_entity)
             .iter()
-            .any(|n| n.ends_with(NODE_SUFFIX))
+            .any(|n| n.ends_with(NODE_SUFFIX) || (self.allow_clients && n.ends_with(CLIENT_SUFFIX)))
         {
             return Err(rustls::Error::General("not a node of this cluster".into()));
         }

@@ -47,22 +47,27 @@ macro_rules! trace {
 #[cfg(any(test, feature = "fault-injection"))]
 pub mod faults;
 mod maps;
+mod mesh;
 mod node;
 mod raft;
 mod transport;
 mod wal;
 
 pub use maps::MAX_MAP_NAME;
+pub use mesh::{DeviceId, Route};
 pub use transport::{new_secret, Error, Result};
 
 use bincode::config::standard;
 use bytes::Bytes;
+use mesh::{Mesh, MeshHandler, MeshSubscription, PeerEntry, PeerInfo, RelayMode};
 use node::Shared;
-use quinn::{Connection, Endpoint};
+use quinn::{Connection, RecvStream, SendStream};
 use serde::{de::DeserializeOwned, Serialize};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -162,114 +167,153 @@ fn key_text<K: Serialize>(key: &K) -> Result<String> {
 
 // -------------------------------------------------------------------- client
 
-/// A connection to one node of a cluster, which moves to the next address on
-/// failure. Every request is safe to repeat: appends carry (client, seq), map
-/// writes are idempotent, reads are reads.
-struct Remote {
-    targets: Vec<(SocketAddr, String)>,
-    /// Index into `targets` of the node in use.
-    at: std::sync::atomic::AtomicUsize,
-    endpoint: Endpoint,
-    cfg: quinn::ClientConfig,
-    conn: tokio::sync::Mutex<Option<(usize, Connection)>>,
+/// Lightweight handler for incoming peer-to-peer traffic on a mesh client.
+/// Holds no strong reference to `MeshClient` so dropping the last `Mycelium`
+/// handle tears down the endpoint cleanly.
+struct ClientHandler;
+
+impl MeshHandler for ClientHandler {
+    fn on_request(
+        self: Arc<Self>,
+        _conn: Connection,
+        _names: Arc<Vec<String>>,
+        role: u8,
+        body: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send>> {
+        Box::pin(async move {
+            let reply = match role {
+                mesh::MESH_PING => Ok(body),
+                mesh::MESH_RELAYED => {
+                    let mut b = Blobs::new(&body);
+                    let res = (|| -> Result<Vec<u8>> {
+                        let _origin = b.text()?;
+                        let inner = *b.take()?.first().ok_or("mesh relayed without role")?;
+                        let inner_body = b.take()?.to_vec();
+                        if !mesh::mesh_relayable(inner) {
+                            return Err(format!("request {inner} cannot be mesh-relayed").into());
+                        }
+                        match inner {
+                            mesh::MESH_PING => Ok(inner_body),
+                            _ => Err(format!("unsupported client request {inner}").into()),
+                        }
+                    })();
+                    res
+                }
+                _ => Err(format!("unsupported client request {role}").into()),
+            };
+            mesh::encode_reply(reply)
+        })
+    }
+
+    fn on_subscribe(
+        self: Arc<Self>,
+        _conn: Connection,
+        _names: Arc<Vec<String>>,
+        role: u8,
+        _body: Vec<u8>,
+        mut send: SendStream,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(async move {
+            let frame = mesh::encode_reply(Err(format!("unsupported subscription {role}").into()));
+            let _ = transport::put(&mut send, &frame).await;
+            let _ = send.finish();
+            Ok(())
+        })
+    }
+
+    fn on_push(
+        self: Arc<Self>,
+        _conn: Connection,
+        _names: Arc<Vec<String>>,
+        _role: u8,
+        _recv: RecvStream,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_datagram(
+        self: Arc<Self>,
+        _conn: Connection,
+        _names: Arc<Vec<String>>,
+        _role: u8,
+        _body: Bytes,
+    ) {
+    }
 }
 
-impl Remote {
-    async fn conn(&self) -> Result<(usize, Connection)> {
-        let mut slot = self.conn.lock().await;
-        if let Some((i, c)) = slot.as_ref().filter(|(_, c)| c.close_reason().is_none()) {
-            return Ok((*i, c.clone()));
-        }
+/// A mesh participant that talks to any cluster node (moving to the next on
+/// failure) and can also open routes to other mesh participants directly or
+/// through a member.
+struct MeshClient {
+    mesh: Arc<Mesh>,
+    targets: Vec<DeviceId>,
+    /// Index into `targets` of the cluster node currently in use.
+    at: std::sync::atomic::AtomicUsize,
+}
+
+impl Drop for MeshClient {
+    fn drop(&mut self) {
+        self.mesh.shutdown();
+    }
+}
+
+impl MeshClient {
+    async fn target_entry(&self) -> Result<(usize, Arc<PeerEntry>)> {
         let start = self.at.load(Ordering::Relaxed);
         let mut last: Error = "no address to connect to".into();
         for k in 0..self.targets.len() {
             let i = (start + k) % self.targets.len();
-            let (addr, name) = &self.targets[i];
-            let dial = async {
-                Ok::<_, Error>(
-                    self.endpoint
-                        .connect_with(self.cfg.clone(), *addr, name)?
-                        .await?,
-                )
+            let Some(entry) = self.mesh.peer(&self.targets[i]) else {
+                continue;
             };
             // Long enough for a handshake on a loaded machine, short enough to
             // move on from a dead node quickly.
-            match tokio::time::timeout(Duration::from_secs(5), dial).await {
-                Ok(Ok(c)) => {
+            match tokio::time::timeout(Duration::from_secs(5), self.mesh.conn(&entry)).await {
+                Ok(Ok(_)) => {
                     self.at.store(i, Ordering::Relaxed);
-                    *slot = Some((i, c.clone()));
-                    return Ok((i, c));
+                    return Ok((i, entry));
                 }
                 Ok(Err(e)) => last = e,
-                Err(_) => last = format!("{addr} did not answer").into(),
+                Err(_) => last = format!("{} did not answer", entry.info.addr).into(),
             }
         }
         Err(last)
     }
 
-    /// Forget a connection that failed, and try the next address next time.
-    async fn drop_conn(&self, i: usize) {
-        let mut slot = self.conn.lock().await;
-        if slot.as_ref().is_some_and(|(j, _)| *j == i) {
-            *slot = None;
-            self.at
-                .store((i + 1) % self.targets.len(), Ordering::Relaxed);
-        }
-    }
-
-    async fn once(&self, conn: &Connection, role: u8, body: &[u8]) -> Result<Vec<u8>> {
-        if !tracing() {
-            return self.exchange(conn, role, body).await;
-        }
-        let started = Instant::now();
-        let before = conn.stats().path;
-        let out = self.exchange(conn, role, body).await;
-        if started.elapsed() > Duration::from_millis(40) {
-            let after = conn.stats().path;
-            trace!(
-                "slow request {role} to {}: {:?}, lost {} -> {}, sent {} -> {}, rtt {:?}",
-                conn.remote_address(),
-                started.elapsed(),
-                before.lost_packets,
-                after.lost_packets,
-                before.sent_packets,
-                after.sent_packets,
-                after.rtt
+    /// Forget a connection that failed, and advance to the next cluster node.
+    fn drop_target(&self, i: usize) {
+        if let Some(id) = self.targets.get(i) {
+            self.mesh.drop_conn(id);
+            let _ = self.at.compare_exchange(
+                i,
+                (i + 1) % self.targets.len(),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
             );
         }
-        out
     }
 
-    async fn exchange(&self, conn: &Connection, role: u8, body: &[u8]) -> Result<Vec<u8>> {
-        let call = async {
-            let (mut send, mut recv) = conn.open_bi().await?;
-            send.write_all(&[role]).await?;
-            transport::put(&mut send, body).await?;
-            let _ = send.finish();
-            transport::get(&mut recv).await
-        };
-        tokio::time::timeout(node::DEADLINE + Duration::from_secs(2), call)
-            .await
-            .map_err(|_| "the node did not answer")?
-    }
-
-    /// Retries lost connections, across every address, until the deadline.
+    /// Retries lost connections, across every cluster node, until the deadline.
     async fn call(&self, role: u8, body: Vec<u8>) -> Result<Vec<u8>> {
         let deadline = Instant::now() + node::DEADLINE;
         loop {
-            let attempt = match self.conn().await {
-                Ok((i, c)) => match self.once(&c, role, &body).await {
+            let attempt = match self.target_entry().await {
+                Ok((i, entry)) => match self
+                    .mesh
+                    .request_direct(&entry, role, &body, node::DEADLINE + Duration::from_secs(2))
+                    .await
+                {
                     Ok(frame) => match node::reply(frame) {
                         // That node cannot serve this now (stopped, or no
                         // leader in reach); another may. Retries are safe.
                         Err(e) if e.is::<node::Unavailable>() => {
-                            self.drop_conn(i).await;
+                            self.drop_target(i);
                             e
                         }
                         done => return done,
                     },
                     Err(e) => {
-                        self.drop_conn(i).await;
+                        self.drop_target(i);
                         e
                     }
                 },
@@ -282,47 +326,29 @@ impl Remote {
         }
     }
 
-    /// Opens a long-lived request. The caller keeps the send side for as long
-    /// as it listens: dropping it, with the receive side, tells the node it
-    /// left and frees the stream. With `acked`, waits for the node's empty
-    /// frame saying the subscription is in place.
-    async fn open(&self, role: u8, body: &[u8], acked: bool) -> Result<Opened> {
-        let (i, c) = self.conn().await?;
-        let opened = async {
-            let (mut send, mut recv) = c.open_bi().await?;
-            send.write_all(&[role]).await?;
-            transport::put(&mut send, body).await?;
-            if acked {
-                let ack = tokio::time::timeout(node::DEADLINE, transport::get(&mut recv))
-                    .await
-                    .map_err(|_| "the node did not confirm the subscription")??;
-                if !ack.is_empty() {
-                    return Err(node::reply(ack)
-                        .err()
-                        .unwrap_or_else(|| "unexpected reply".into()));
-                }
-            }
-            Ok::<_, Error>((send, recv))
-        };
-        match opened.await {
-            Ok((send, recv)) => Ok((i, send, recv)),
+    /// Opens a long-lived subscription stream on the active cluster node.
+    async fn open(&self, role: u8, body: &[u8], acked: bool) -> Result<(usize, MeshSubscription)> {
+        let (i, entry) = self.target_entry().await?;
+        match self
+            .mesh
+            .open_subscribe(&entry, role, body, acked, node::DEADLINE)
+            .await
+        {
+            Ok(sub) => Ok((i, sub)),
             Err(e) => {
-                self.drop_conn(i).await;
+                self.drop_target(i);
                 Err(e)
             }
         }
     }
 
-    /// A long-lived subscription that reconnects, to any address, on failure.
-    /// `next_request` builds the request from the last frame seen; `decode`
-    /// turns a frame into an item, or None for a frame that means "start
-    /// over". `first` is a stream already opened for the first request.
+    /// A long-lived subscription that reconnects, to any cluster node, on failure.
     #[allow(clippy::too_many_arguments)]
     fn subscribe<T: Send + 'static>(
         self: Arc<Self>,
         role: u8,
         mut request: Vec<u8>,
-        mut first: Option<Opened>,
+        mut first: Option<(usize, MeshSubscription)>,
         acked: bool,
         mut next_request: impl FnMut(&T) -> Option<Vec<u8>> + Send + 'static,
         decode: impl Fn(&[u8]) -> Option<T> + Send + 'static,
@@ -334,15 +360,15 @@ impl Remote {
                     Some(o) => Ok(o),
                     None => self.open(role, &request, acked).await,
                 };
-                // `_send` lives exactly as long as this subscription.
-                if let Ok((i, _send, mut recv)) = opened {
+                // `sub` holds both `send` and the idle-reaper subscription guard.
+                if let Ok((i, mut sub)) = opened {
                     loop {
                         let frame = tokio::select! {
-                            f = transport::get(&mut recv) => f,
+                            f = transport::get(&mut sub.recv) => f,
                             _ = tx.closed() => return,
                         };
                         let Ok(frame) = frame else {
-                            self.drop_conn(i).await;
+                            self.drop_target(i);
                             break;
                         };
                         let Some(item) = decode(&frame) else { break };
@@ -417,13 +443,10 @@ impl Remote {
     }
 }
 
-/// A long-lived request's stream: (connection index, send side, receive side).
-type Opened = (usize, quinn::SendStream, quinn::RecvStream);
-
 #[derive(Clone)]
 enum Backend {
     Local(Arc<Shared>),
-    Remote(Arc<Remote>),
+    Remote(Arc<MeshClient>),
 }
 
 impl Backend {
@@ -493,7 +516,7 @@ impl Backend {
             Backend::Local(s) if ephemeral => Ok(s.follow_ephemeral(name.to_string(), from)),
             Backend::Local(s) => Ok(s.follow(name.to_string(), from)),
             Backend::Remote(r) => {
-                r.conn().await?;
+                r.target_entry().await?;
                 Ok(r.clone().follow(name.to_string(), from, ephemeral))
             }
         }
@@ -924,6 +947,64 @@ impl Mycelium {
     pub async fn status(&self) -> Result<Status> {
         self.backend.status().await
     }
+
+    fn mesh(&self) -> Option<Arc<Mesh>> {
+        match &self.backend {
+            Backend::Local(s) => s.mesh(),
+            Backend::Remote(r) => Some(r.mesh.clone()),
+        }
+    }
+
+    /// This participant's device id on the mesh.
+    pub fn device_id(&self) -> DeviceId {
+        match &self.backend {
+            Backend::Local(s) => s.id.clone(),
+            Backend::Remote(r) => r.mesh.id.clone(),
+        }
+    }
+
+    /// This participant's listening address on the mesh, if networked.
+    pub fn addr(&self) -> Option<SocketAddr> {
+        self.mesh().map(|m| m.addr)
+    }
+
+    /// Register another mesh participant (node or client) so traffic can be
+    /// routed to it directly or via a cluster member.
+    pub fn add_peer(&self, peer: Peer) {
+        if let Some(m) = self.mesh() {
+            m.ensure_peer(
+                DeviceId::from_addr(peer.addr),
+                peer.addr,
+                peer.server_name().to_string(),
+                false,
+            );
+        }
+    }
+
+    /// Current route to `peer` on the mesh (`Route::Direct` or `Route::Via(member)`).
+    pub fn route(&self, peer: &DeviceId) -> Option<Route> {
+        self.mesh().and_then(|m| m.route(peer))
+    }
+
+    /// Whether there is currently a live QUIC connection open to `peer`.
+    pub fn is_connected(&self, peer: &DeviceId) -> bool {
+        self.mesh().is_some_and(|m| m.has_live_conn(peer))
+    }
+
+    /// Send a request to any mesh participant (direct, or relayed one hop
+    /// through a cluster member if the direct link is unavailable) and return
+    /// its echoed payload.
+    pub async fn mesh_ping(&self, peer: &DeviceId, payload: &[u8]) -> Result<Vec<u8>> {
+        let m = self.mesh().ok_or("local in-memory handle has no mesh")?;
+        m.request(
+            peer,
+            mesh::MESH_PING,
+            payload.to_vec(),
+            node::DEADLINE,
+            RelayMode::Mesh,
+        )
+        .await
+    }
 }
 
 /// What a node is doing right now. `Display` prints a short report.
@@ -1026,6 +1107,7 @@ pub struct Client {
     targets: Vec<(SocketAddr, Option<String>)>,
     tls: Option<(PathBuf, PathBuf)>,
     secret: Option<String>,
+    idle_timeout: Duration,
 }
 
 impl Client {
@@ -1035,6 +1117,7 @@ impl Client {
             targets: vec![(addr, None)],
             tls: None,
             secret: None,
+            idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
         }
     }
 
@@ -1044,6 +1127,7 @@ impl Client {
             targets: vec![(addr, Some(name.into()))],
             tls: None,
             secret: None,
+            idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
         }
     }
 
@@ -1053,6 +1137,7 @@ impl Client {
             targets: peers.into_iter().map(|p| (p.addr, p.name)).collect(),
             tls: None,
             secret: None,
+            idle_timeout: mesh::DEFAULT_IDLE_TIMEOUT,
         }
     }
 
@@ -1078,8 +1163,17 @@ impl Client {
         self
     }
 
+    /// Close idle mesh connections with no active subscriptions after `timeout`.
+    /// Default: 30 s.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
     pub async fn connect(self) -> Result<Mycelium> {
         let first = self.targets.first().ok_or("no address to connect to")?;
+        let bind = transport::client_bind_addr(first.0);
+        let reset_key = transport::reset_key(None)?;
         if let Some(secret) = &self.secret {
             if self.tls.is_some() {
                 return Err("Client::with_secret or Client::with_tls, not both".into());
@@ -1088,19 +1182,40 @@ impl Client {
                 return Err(format!("{a}: with a secret, nodes are addresses (Peer::new)").into());
             }
             let ca = transport::ClusterCa::from_secret(secret)?;
-            let remote = Remote {
-                targets: self
-                    .targets
-                    .iter()
-                    .map(|(a, _)| (*a, transport::node_name(a.ip())))
-                    .collect(),
+            let id = ca.client_identity()?;
+            let endpoint = transport::server_endpoint_cluster(bind, &id, &ca, &reset_key)?;
+            let me_addr = endpoint.local_addr()?;
+            let node_cfg = transport::client_config_cluster(&id, &ca)?;
+            let peer_cfg = transport::client_config_cluster_peers(&id, &ca, true)?;
+            let mesh = Mesh::new(
+                DeviceId::from_addr(me_addr),
+                me_addr,
+                endpoint,
+                peer_cfg,
+                self.idle_timeout,
+            );
+            let mut targets = Vec::with_capacity(self.targets.len());
+            for (addr, _) in &self.targets {
+                let peer_id = DeviceId::from_addr(*addr);
+                mesh.upsert_peer(
+                    PeerInfo {
+                        id: peer_id.clone(),
+                        addr: *addr,
+                        server_name: transport::node_name(addr.ip()),
+                        is_member: true,
+                    },
+                    node_cfg.clone(),
+                );
+                targets.push(peer_id);
+            }
+            mesh.start_accept(Arc::new(ClientHandler));
+            let client = MeshClient {
+                mesh,
+                targets,
                 at: std::sync::atomic::AtomicUsize::new(0),
-                endpoint: transport::client_endpoint(first.0)?,
-                cfg: transport::client_config_cluster(&ca.client_identity()?, &ca)?,
-                conn: tokio::sync::Mutex::new(None),
             };
-            remote.conn().await?;
-            return Ok(Mycelium::with(Backend::Remote(Arc::new(remote))));
+            client.target_entry().await?;
+            return Ok(Mycelium::with(Backend::Remote(Arc::new(client))));
         }
         let verified = first.1.is_some();
         for (addr, name) in &self.targets {
@@ -1121,19 +1236,41 @@ impl Client {
             Some((cert, key)) => Some(transport::Identity::load(cert, key)?),
             None => None,
         };
-        let remote = Remote {
-            targets: self
-                .targets
-                .iter()
-                .map(|(a, n)| (*a, n.clone().unwrap_or_else(|| "localhost".into())))
-                .collect(),
-            at: std::sync::atomic::AtomicUsize::new(0),
-            endpoint: transport::client_endpoint(first.0)?,
-            cfg: transport::client_config(verified, identity.as_ref())?,
-            conn: tokio::sync::Mutex::new(None),
+        let endpoint = match &identity {
+            Some(id) => transport::server_endpoint_cert(bind, id, &reset_key)?,
+            None => transport::server_endpoint_local(bind, &reset_key)?,
         };
-        remote.conn().await?;
-        Ok(Mycelium::with(Backend::Remote(Arc::new(remote))))
+        let me_addr = endpoint.local_addr()?;
+        let cfg = transport::client_config(verified, identity.as_ref())?;
+        let mesh = Mesh::new(
+            DeviceId::from_addr(me_addr),
+            me_addr,
+            endpoint,
+            cfg.clone(),
+            self.idle_timeout,
+        );
+        let mut targets = Vec::with_capacity(self.targets.len());
+        for (addr, name) in &self.targets {
+            let peer_id = DeviceId::from_addr(*addr);
+            mesh.upsert_peer(
+                PeerInfo {
+                    id: peer_id.clone(),
+                    addr: *addr,
+                    server_name: name.clone().unwrap_or_else(|| "localhost".into()),
+                    is_member: true,
+                },
+                cfg.clone(),
+            );
+            targets.push(peer_id);
+        }
+        mesh.start_accept(Arc::new(ClientHandler));
+        let client = MeshClient {
+            mesh,
+            targets,
+            at: std::sync::atomic::AtomicUsize::new(0),
+        };
+        client.target_entry().await?;
+        Ok(Mycelium::with(Backend::Remote(Arc::new(client))))
     }
 }
 
