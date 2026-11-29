@@ -126,6 +126,7 @@ struct Ephemeral {
 pub(crate) struct Shared {
     pub me: SocketAddr,
     pub id: DeviceId,
+    device_key: Option<DeviceKey>,
     local_device: Mutex<Device>,
     core: Mutex<Core>,
     maps: Maps,
@@ -320,6 +321,7 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
     let s = Shared::new(
         me,
         device_id,
+        cfg.device_key,
         core,
         maps,
         docs,
@@ -351,6 +353,7 @@ impl Shared {
     fn new(
         me: SocketAddr,
         id: DeviceId,
+        device_key: Option<DeviceKey>,
         core: Core,
         maps: Maps,
         docs: Arc<Docs>,
@@ -366,11 +369,13 @@ impl Shared {
             name: identity::default_device_name(),
             kind: DeviceKind::Server,
             platform: identity::current_platform(),
+            encryption_key: device_key.as_ref().map(DeviceKey::x25519_public_key),
         };
         Arc::new(Self {
             me,
             channels: ChannelHub::new(id.clone()),
             id,
+            device_key,
             local_device: Mutex::new(local_device),
             core: Mutex::new(core),
             maps,
@@ -405,6 +410,10 @@ impl Shared {
             .clone()
     }
 
+    pub fn device_key(&self) -> Option<DeviceKey> {
+        self.device_key.clone()
+    }
+
     pub fn set_local_device(&self, dev: Device) {
         *self.local_device.lock().unwrap_or_else(|e| e.into_inner()) = dev;
     }
@@ -437,6 +446,7 @@ impl Shared {
         let s = Self::new(
             me,
             DeviceId::from_addr(me),
+            None,
             core,
             Maps::memory(),
             Docs::memory(),

@@ -54,6 +54,7 @@ mod mesh;
 mod node;
 mod presence;
 mod raft;
+mod secrets;
 mod transport;
 mod wal;
 
@@ -67,6 +68,7 @@ pub use identity::{
 pub use maps::MAX_MAP_NAME;
 pub use mesh::{DeviceId, Route};
 pub use presence::{Activity, Cursor, Here, Presence};
+pub use secrets::{Reader, SecretBytes, Secrets};
 pub use transport::{new_secret, Error, Result};
 
 use bincode::config::standard;
@@ -273,6 +275,7 @@ struct MeshClient {
     channels: Arc<ChannelHub>,
     docs: Arc<Docs>,
     synced_docs: std::sync::Mutex<std::collections::HashSet<String>>,
+    device_key: Option<DeviceKey>,
     local_device: std::sync::Mutex<Device>,
     server_name: String,
     targets: Vec<DeviceId>,
@@ -1845,6 +1848,12 @@ impl Mycelium {
         }
     }
 
+    /// End-to-end sealed secrets (`put`, `get`, `rotate`, `remove`, `list`),
+    /// wrapped per reader device via X25519 + ChaCha20-Poly1305.
+    pub fn secrets(&self) -> Secrets {
+        Secrets::new(self.clone())
+    }
+
     /// The cluster's members, as the node you talk to sees them.
     pub async fn members(&self) -> Result<Vec<Member>> {
         Ok(self
@@ -1886,6 +1895,14 @@ impl Mycelium {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+        }
+    }
+
+    /// This participant's `DeviceKey`, if configured.
+    pub fn device_key(&self) -> Option<DeviceKey> {
+        match &self.backend {
+            Backend::Local(s) => s.device_key(),
+            Backend::Remote(r) => r.device_key.clone(),
         }
     }
 
@@ -1950,6 +1967,7 @@ impl Mycelium {
             name: device_name.to_string(),
             kind,
             platform: identity::current_platform(),
+            encryption_key: self.device_key().map(|k| k.x25519_public_key()),
         };
         let s = self.stream::<IdentityEvent>(identity::IDENTITY_STREAM);
         s.append_many(&[
@@ -1977,6 +1995,7 @@ impl Mycelium {
             name: device_name.to_string(),
             kind,
             platform: identity::current_platform(),
+            encryption_key: self.device_key().map(|k| k.x25519_public_key()),
         };
         self.stream::<IdentityEvent>(identity::IDENTITY_STREAM)
             .append(&IdentityEvent::EnrollmentRequested {
@@ -2299,6 +2318,7 @@ impl Client {
                 name: identity::default_device_name(),
                 kind: DeviceKind::Desktop,
                 platform: identity::current_platform(),
+                encryption_key: self.device_key.as_ref().map(DeviceKey::x25519_public_key),
             };
             let channels = ChannelHub::new(me_id.clone());
             let mesh = Mesh::new(me_id, me_addr, endpoint, peer_cfg, self.idle_timeout);
@@ -2324,6 +2344,7 @@ impl Client {
                 channels,
                 docs,
                 synced_docs: std::sync::Mutex::new(std::collections::HashSet::new()),
+                device_key: self.device_key,
                 local_device: std::sync::Mutex::new(local_device),
                 server_name: id.name().unwrap_or_else(|| "localhost".into()),
                 targets,
@@ -2368,6 +2389,7 @@ impl Client {
             name: identity::default_device_name(),
             kind: DeviceKind::Desktop,
             platform: identity::current_platform(),
+            encryption_key: self.device_key.as_ref().map(DeviceKey::x25519_public_key),
         };
         let channels = ChannelHub::new(me_id.clone());
         let mesh = Mesh::new(me_id, me_addr, endpoint, cfg.clone(), self.idle_timeout);
@@ -2393,6 +2415,7 @@ impl Client {
             channels,
             docs,
             synced_docs: std::sync::Mutex::new(std::collections::HashSet::new()),
+            device_key: self.device_key,
             local_device: std::sync::Mutex::new(local_device),
             server_name: identity
                 .as_ref()

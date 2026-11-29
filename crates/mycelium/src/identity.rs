@@ -7,6 +7,7 @@ use crate::mesh::DeviceId;
 use crate::wal::write_atomic;
 use crate::Result;
 use ring::digest;
+use ring::hkdf;
 use ring::rand::SecureRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Durable stream recording all user, device, and enrollment events.
 pub(crate) const IDENTITY_STREAM: &str = "_identity";
@@ -67,6 +69,9 @@ pub struct Device {
     pub name: String,
     pub kind: DeviceKind,
     pub platform: String,
+    /// X25519 public key used to wrap per-secret data keys for this device.
+    #[serde(default)]
+    pub encryption_key: Option<[u8; 32]>,
 }
 
 /// A person on the mesh.
@@ -108,12 +113,22 @@ pub fn default_device_name() -> String {
 
 const DEVICE_KEY_FILE: &str = "device.key";
 
+struct HkdfLen(usize);
+impl hkdf::KeyType for HkdfLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
 /// Persistent Ed25519 identity key for a device. Its `DeviceId` is derived
-/// from the SHA-256 hash of its public key.
+/// from the SHA-256 hash of its public key, and a companion static X25519
+/// keypair is derived from the same seed for secret key wrapping (M6).
 #[derive(Clone)]
 pub struct DeviceKey {
-    pkcs8: Arc<Vec<u8>>,
+    pkcs8: Arc<Zeroizing<Vec<u8>>>,
     pub_bytes: [u8; 32],
+    x25519_priv: Arc<Zeroizing<[u8; 32]>>,
+    x25519_pub: [u8; 32],
     id: DeviceId,
 }
 
@@ -135,6 +150,7 @@ impl DeviceKey {
     }
 
     fn from_pkcs8(pkcs8: Vec<u8>) -> Result<Self> {
+        let pkcs8 = Zeroizing::new(pkcs8);
         let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| "invalid device.key")?;
         let pub_bytes: [u8; 32] = kp
             .public_key()
@@ -143,9 +159,31 @@ impl DeviceKey {
             .map_err(|_| "unexpected Ed25519 public key length")?;
         let d = digest::digest(&digest::SHA256, &pub_bytes);
         let id = DeviceId(format!("dev-{}", hex(&d.as_ref()[..16])));
+
+        let mut x_seed = Zeroizing::new([0u8; 32]);
+        hkdf::Salt::new(hkdf::HKDF_SHA256, b"mycelium device x25519")
+            .extract(&pkcs8)
+            .expand(&[b"x25519 static key"], HkdfLen(32))
+            .and_then(|okm| okm.fill(x_seed.as_mut()))
+            .map_err(|_| "cannot derive device X25519 key")?;
+        let x_priv = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            x_seed.as_ref(),
+        )
+        .map_err(|_| "invalid X25519 key material")?;
+        let x_pub_raw = x_priv
+            .compute_public_key()
+            .map_err(|_| "cannot compute X25519 public key")?;
+        let x25519_pub: [u8; 32] = x_pub_raw
+            .as_ref()
+            .try_into()
+            .map_err(|_| "unexpected X25519 public key length")?;
+
         Ok(Self {
             pkcs8: Arc::new(pkcs8),
             pub_bytes,
+            x25519_priv: Arc::new(x_seed),
+            x25519_pub,
             id,
         })
     }
@@ -178,6 +216,29 @@ impl DeviceKey {
     /// Raw 32-byte Ed25519 public key.
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.pub_bytes
+    }
+
+    /// Raw 32-byte X25519 public key for secret key wrapping.
+    pub fn x25519_public_key(&self) -> [u8; 32] {
+        self.x25519_pub
+    }
+
+    /// Perform static X25519 Diffie-Hellman against `peer_pub`, returning a
+    /// zeroizing 32-byte shared secret.
+    pub(crate) fn x25519_agree(&self, peer_pub: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+        let priv_key = aws_lc_rs::agreement::PrivateKey::from_private_key(
+            &aws_lc_rs::agreement::X25519,
+            &self.x25519_priv[..],
+        )
+        .map_err(|_| "cannot load X25519 private key")?;
+        let peer =
+            aws_lc_rs::agreement::UnparsedPublicKey::new(&aws_lc_rs::agreement::X25519, peer_pub);
+        aws_lc_rs::agreement::agree(&priv_key, peer, "x25519 agreement failed", |ss| {
+            let mut out = Zeroizing::new([0u8; 32]);
+            out.copy_from_slice(ss);
+            Ok(out)
+        })
+        .map_err(|e| e.into())
     }
 
     /// DNS SAN embedded in cluster-secret certificates for this device.
