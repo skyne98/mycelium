@@ -20,6 +20,20 @@ cargo run --example hello tailnet <port>                # every tailnet machine,
 cargo run --example hello join    <addr>=<name>...      # attach, failing over between nodes
 ```
 
+## An app on the tailnet
+
+```rust
+let app = mycelium::App::open("notes").await?;      // no port, secret or config
+let notes = app.map::<String, String>("notes");     // same primitives below
+let log = app.stream::<String>("log");
+```
+
+`App::open` finds the tailnet through Tailscale, derives the app's cluster
+secret and port from its name, joins an existing app node, or serves one on
+this machine. `App::open_in(name, dir)` keeps the data somewhere else. An
+`App` derefs to `Mycelium`, so `stream`, `map`, `text`, `list`, `channel`
+and `presence` work directly on it; keep it alive while the node should serve.
+
 ## The two primitives
 
 | | `Stream<T>` | `Map<K, V>` |

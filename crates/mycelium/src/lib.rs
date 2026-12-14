@@ -44,6 +44,7 @@ macro_rules! trace {
     };
 }
 
+mod app;
 mod channel;
 mod docs;
 #[cfg(any(test, feature = "fault-injection"))]
@@ -55,9 +56,11 @@ mod node;
 mod presence;
 mod raft;
 mod secrets;
+mod tailnet;
 mod transport;
 mod wal;
 
+pub use app::App;
 pub use channel::ChannelEvent;
 pub use docs::{DocChange, TextDelta, TextOp};
 pub use identity::{
@@ -69,6 +72,7 @@ pub use maps::MAX_MAP_NAME;
 pub use mesh::{DeviceId, Route};
 pub use presence::{Activity, Cursor, Here, Presence};
 pub use secrets::{Reader, SecretBytes, Secrets};
+pub use tailnet::{tailnet_peers, tailnet_self};
 pub use transport::{new_secret, Error, Result};
 
 use bincode::config::standard;
@@ -1761,6 +1765,14 @@ impl Mycelium {
         Self::with(Backend::Local(Shared::memory()))
     }
 
+    /// One process, durable on disk, no sockets or ports. What is written
+    /// here survives a restart and can be read by another handle later.
+    pub fn local_at(dir: impl Into<PathBuf>) -> Result<Self> {
+        Ok(Self::with(Backend::Local(node::local_on_disk(
+            &dir.into(),
+        )?)))
+    }
+
     /// Serve a standalone node on `addr` (loopback without TLS) until the process ends.
     pub async fn serve(addr: SocketAddr) -> Result<()> {
         Node::bind(addr).serve().await
@@ -2678,7 +2690,7 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
@@ -2690,47 +2702,6 @@ fn default_data_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("mycelium")
-}
-
-fn tailscale_status() -> Result<serde_json::Value> {
-    let out = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .map_err(|e| format!("cannot run tailscale: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-fn tailnet_peer(p: &serde_json::Value, port: u16) -> Option<Peer> {
-    let ip: std::net::IpAddr = p["TailscaleIPs"][0].as_str()?.parse().ok()?;
-    let name = p["DNSName"].as_str()?.trim_end_matches('.');
-    Some(Peer::verified(SocketAddr::new(ip, port), name))
-}
-
-/// This machine on the tailnet: its address on `port`, and the name its
-/// `tailscale cert` certificate carries.
-pub fn tailnet_self(port: u16) -> Result<Peer> {
-    tailnet_peer(&tailscale_status()?["Self"], port)
-        .ok_or_else(|| "tailscale reports no address for this machine".into())
-}
-
-/// Every online machine on this tailnet, as a verified peer on `port`. Feed
-/// it to `Node::cluster`, `Node::join` or `Client::any`. Requires the
-/// `tailscale` CLI.
-pub fn tailnet_peers(port: u16) -> Result<Vec<Peer>> {
-    let v = tailscale_status()?;
-    let peer = |p: &serde_json::Value| tailnet_peer(p, port);
-    let mut peers: Vec<Peer> = v["Peer"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.values())
-        .filter(|p| p["Online"].as_bool() == Some(true))
-        .filter_map(peer)
-        .collect();
-    peers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(peers)
 }
 
 /// A running node. Dropping it stops it at once.

@@ -348,6 +348,31 @@ pub(crate) fn start(cfg: Config) -> Result<Arc<Shared>> {
     Ok(s)
 }
 
+/// One process, durable on disk, no sockets or ports. A local cluster of one;
+/// the log, maps and docs live under `dir` across restarts.
+pub(crate) fn local_on_disk(dir: &std::path::Path) -> Result<Arc<Shared>> {
+    std::fs::create_dir_all(dir)?;
+    // No network identity is needed; only a stable id inside the raft log.
+    let me = SocketAddr::from(([127, 0, 0, 1], 1));
+    let solo = vec![Member {
+        addr: me,
+        name: None,
+        voter: true,
+    }];
+    let (wal, loaded) = Wal::open(&dir.join("raft"))?;
+    let maps = Maps::open(dir.join("maps"))?;
+    let docs = Docs::open(dir.join("docs"))?;
+    let core = Core::new(me, solo, Some(wal), loaded, Instant::now())?;
+    let id = DeviceId::from_addr(me);
+    let s = Shared::new(me, id, None, core, maps, docs, None, None, None, None, None);
+    tokio::spawn(s.clone().elections());
+    tokio::spawn(s.clone().disk());
+    tokio::spawn(s.clone().snapshots());
+    tokio::spawn(s.clone().expiry());
+    s.kick();
+    Ok(s)
+}
+
 impl Shared {
     #[allow(clippy::too_many_arguments)]
     fn new(
