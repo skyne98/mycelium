@@ -8,6 +8,7 @@ use crate::Result;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroResult, LoroValue, ValueOrContainer, VersionVector};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -16,6 +17,17 @@ use std::time::SystemTime;
 /// `.tmp` while it is written; 125 bytes is the most that fits the usual
 /// 255-byte limit on a file name.
 pub const MAX_MAP_NAME: usize = 125;
+
+/// A map file is a journal of Loro blobs: this magic, then frames of
+/// `[len u32][crc32 u32][blob]`. The first frame may be a snapshot; every
+/// later one is an incremental update, so a write appends it instead of
+/// rewriting a whole map. Files without the magic are old single snapshots
+/// and are read as before.
+const MAGIC: &[u8; 8] = b"MYCMAP01";
+const FRAME_HEADER: usize = 8;
+/// Compact a journal once this many bytes have been appended since the last
+/// compaction, so appends stay cheap without letting the file grow forever.
+const COMPACT_AFTER: u64 = 32 * 1024 * 1024;
 
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() {
@@ -40,11 +52,24 @@ pub(crate) struct Maps {
 struct Inner {
     docs: HashMap<String, LoroDoc>,
     dirty: HashSet<String>,
+    /// Updates made locally or imported since the last flush, ready to append.
+    pending: HashMap<String, Vec<Vec<u8>>>,
     /// Identity of each map's file as last read or written, so another
     /// process's write is noticed and merged in before reading or writing.
-    stamps: HashMap<String, Stamp>,
+    files: HashMap<String, FileState>,
     /// Random per process: loro needs every concurrent writer to be distinct.
     peer: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileState {
+    stamp: Stamp,
+    /// True for the append-only journal format, false for a legacy snapshot.
+    log: bool,
+    /// Bytes of a journal already imported into memory.
+    end: u64,
+    /// Bytes appended since the map was last compacted.
+    grown: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +91,56 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
             meta.ino()
         },
     })
+}
+
+fn frame(payload: &[u8]) -> Result<Vec<u8>> {
+    let len: u32 = payload
+        .len()
+        .try_into()
+        .map_err(|_| "map update too large")?;
+    let mut out = Vec::with_capacity(FRAME_HEADER + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&crate::wal::crc32(payload).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Complete frames in `bytes` from `from`, and the offset after the last
+/// good one. A torn or damaged tail (a crash in the middle of an append) is
+/// left out; the next append cuts it off.
+fn frames(bytes: &[u8], from: usize) -> (Vec<&[u8]>, usize) {
+    let mut out = Vec::new();
+    let mut at = from;
+    while bytes.len().saturating_sub(at) >= FRAME_HEADER {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let crc = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+        let start = at + FRAME_HEADER;
+        let Some(end) = start.checked_add(len) else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        let payload = &bytes[start..end];
+        if crate::wal::crc32(payload) != crc {
+            break;
+        }
+        out.push(payload);
+        at = end;
+    }
+    (out, at)
+}
+
+fn same_file(a: Stamp, b: Stamp) -> bool {
+    #[cfg(unix)]
+    {
+        a.ino == b.ino
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        true
+    }
 }
 
 /// Holds the cross-process lock and this process's ops mutex for one call.
@@ -119,7 +194,8 @@ impl Maps {
             inner: Mutex::new(Inner {
                 docs: HashMap::new(),
                 dirty: HashSet::new(),
-                stamps: HashMap::new(),
+                pending: HashMap::new(),
+                files: HashMap::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
             dir: None,
@@ -143,7 +219,8 @@ impl Maps {
             inner: Mutex::new(Inner {
                 docs: HashMap::new(),
                 dirty: HashSet::new(),
-                stamps: HashMap::new(),
+                pending: HashMap::new(),
+                files: HashMap::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
             dir: Some(dir.clone()),
@@ -154,7 +231,8 @@ impl Maps {
             let _disk = maps.disk()?;
             let mut g = maps.lock();
             for entry in std::fs::read_dir(&dir)? {
-                let path = entry?.path();
+                let entry = entry?;
+                let path = entry.path();
                 let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
                     continue;
                 };
@@ -164,18 +242,55 @@ impl Maps {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
                 let Some(name) = unhex(file).and_then(|b| String::from_utf8(b).ok()) else {
                     continue;
                 };
-                let Some(stamp) = stamp_of(&path) else {
-                    continue;
-                };
                 let bytes = std::fs::read(&path)?;
-                {
-                    let doc = g.doc(&name)?;
-                    doc.import(&bytes)?;
+                if bytes.starts_with(MAGIC) {
+                    let (blobs, end) = frames(&bytes, MAGIC.len());
+                    {
+                        let doc = g.doc(&name)?;
+                        for blob in blobs {
+                            doc.import(blob)?;
+                        }
+                    }
+                    // Cut a torn tail from a crash so the next append is clean.
+                    if end < bytes.len() {
+                        let f = OpenOptions::new().write(true).open(&path)?;
+                        f.set_len(end as u64)?;
+                        f.sync_all()?;
+                    }
+                    if let Some(stamp) = stamp_of(&path) {
+                        g.files.insert(
+                            name,
+                            FileState {
+                                stamp,
+                                log: true,
+                                end: end as u64,
+                                grown: 0,
+                            },
+                        );
+                    }
+                } else {
+                    {
+                        let doc = g.doc(&name)?;
+                        doc.import(&bytes)?;
+                    }
+                    if let Some(stamp) = stamp_of(&path) {
+                        g.files.insert(
+                            name,
+                            FileState {
+                                stamp,
+                                log: false,
+                                end: 0,
+                                grown: 0,
+                            },
+                        );
+                    }
                 }
-                g.stamps.insert(name, stamp);
             }
         }
         Ok(maps)
@@ -196,26 +311,62 @@ impl Maps {
         })
     }
 
-    /// Merge the map's current snapshot on disk into memory if another
-    /// process wrote it since this process last read or wrote it.
+    /// Merge what changed on disk since this process last read or wrote it.
     fn refresh(&self, g: &mut Inner, name: &str) -> Result<()> {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
         let path = dir.join(hex(name.as_bytes()));
         let Some(stamp) = stamp_of(&path) else {
-            g.stamps.remove(name);
+            g.files.remove(name);
             return Ok(());
         };
-        if g.stamps.get(name) == Some(&stamp) {
+        let prev = g.files.get(name).copied();
+        if prev.is_some_and(|f| f.stamp == stamp) {
             return Ok(());
         }
         let bytes = std::fs::read(&path)?;
-        {
-            let doc = g.doc(name)?;
-            doc.import(&bytes)?;
+        if bytes.starts_with(MAGIC) {
+            // An append keeps the inode and only grows the file: read the new
+            // tail instead of replaying the whole journal.
+            let (from, grown) = match prev {
+                Some(f) if f.log && f.end <= bytes.len() as u64 && same_file(f.stamp, stamp) => (
+                    f.end as usize,
+                    f.grown + (bytes.len() as u64).saturating_sub(f.end),
+                ),
+                _ => (MAGIC.len(), 0),
+            };
+            let (blobs, end) = frames(&bytes, from);
+            {
+                let doc = g.doc(name)?;
+                for blob in blobs {
+                    doc.import(blob)?;
+                }
+            }
+            g.files.insert(
+                name.to_string(),
+                FileState {
+                    stamp,
+                    log: true,
+                    end: end as u64,
+                    grown,
+                },
+            );
+        } else {
+            {
+                let doc = g.doc(name)?;
+                doc.import(&bytes)?;
+            }
+            g.files.insert(
+                name.to_string(),
+                FileState {
+                    stamp,
+                    log: false,
+                    end: 0,
+                    grown: 0,
+                },
+            );
         }
-        g.stamps.insert(name.to_string(), stamp);
         Ok(())
     }
 
@@ -251,6 +402,10 @@ impl Maps {
             doc.export(ExportMode::updates(&before))?
         };
         g.dirty.insert(name.to_string());
+        g.pending
+            .entry(name.to_string())
+            .or_default()
+            .push(update.clone());
         Ok(update)
     }
 
@@ -288,11 +443,22 @@ impl Maps {
         fresh.import(&state)?;
         g.docs.insert(name.to_string(), fresh);
         g.dirty.remove(name);
+        g.pending.remove(name);
         if let Some(dir) = &self.dir {
             let file = hex(name.as_bytes());
-            write_atomic(dir, &file, &state)?;
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend_from_slice(&frame(&state)?);
+            write_atomic(dir, &file, &bytes)?;
             if let Some(stamp) = stamp_of(&dir.join(&file)) {
-                g.stamps.insert(name.to_string(), stamp);
+                g.files.insert(
+                    name.to_string(),
+                    FileState {
+                        stamp,
+                        log: true,
+                        end: bytes.len() as u64,
+                        grown: 0,
+                    },
+                );
             }
         }
         Ok(())
@@ -347,6 +513,10 @@ impl Maps {
         };
         if !changed.is_empty() {
             g.dirty.insert(name.to_string());
+            g.pending
+                .entry(name.to_string())
+                .or_default()
+                .push(update.to_vec());
         }
         Ok(changed)
     }
@@ -420,11 +590,10 @@ impl Maps {
         Ok(out)
     }
 
-    /// Snapshot every changed map to disk. Returns the maps that could not
-    /// be written; they stay dirty for the next flush, and the rest are saved
-    /// regardless.
-    // ponytail: whole-document snapshots; switch to appending updates if maps
-    // grow past a few megabytes.
+    /// Write every changed map's pending updates to disk. A journal only
+    /// grows by the new frames; a legacy whole-snapshot file is converted to
+    /// the journal once. Returns maps that could not be written; they stay
+    /// dirty for the next flush, and the rest are saved regardless.
     pub fn flush(&self) -> Vec<(String, std::io::Error)> {
         let Some(dir) = &self.dir else {
             return Vec::new();
@@ -434,42 +603,136 @@ impl Maps {
             Err(e) => return vec![(".".to_string(), std::io::Error::other(e.to_string()))],
         };
         let mut failed = Vec::new();
+        let mut compact = Vec::new();
         let names: Vec<String> = self.lock().dirty.drain().collect();
         for name in names {
-            // Merge any other process's write first, so this snapshot keeps
-            // their edits instead of overwriting them.
-            let snap = {
+            let (path, mut updates, state) = {
                 let mut g = self.lock();
                 if let Err(e) = self.refresh(&mut g, &name) {
                     failed.push((name.clone(), std::io::Error::other(e.to_string())));
                     continue;
                 }
-                let Some(d) = g.docs.get(&name) else { continue };
-                match d.export(ExportMode::Snapshot) {
-                    Ok(snap) => snap,
-                    Err(e) => {
+                let updates = g.pending.remove(&name).unwrap_or_default();
+                let state = g.files.get(&name).copied();
+                (dir.join(hex(name.as_bytes())), updates, state)
+            };
+            // A map dirtied without an edit in this process (an in-memory doc
+            // put back by hand) still has to be saved: export it whole.
+            if updates.is_empty() {
+                let exported = {
+                    let g = self.lock();
+                    g.docs.get(&name).map(|d| d.export(ExportMode::Snapshot))
+                };
+                match exported {
+                    Some(Ok(snap)) => updates.push(snap),
+                    Some(Err(e)) => {
                         failed.push((name.clone(), std::io::Error::other(e.to_string())));
                         continue;
                     }
+                    None => continue,
                 }
-            };
-            let called = hex(name.as_bytes());
-            match write_atomic(dir, &called, &snap) {
-                Ok(()) => {
-                    if let Some(stamp) = stamp_of(&dir.join(&called)) {
-                        self.lock().stamps.insert(name, stamp);
+            }
+            let mut appended = Vec::new();
+            let mut bad = None;
+            for update in &updates {
+                match frame(update) {
+                    Ok(f) => appended.extend_from_slice(&f),
+                    Err(e) => {
+                        bad = Some(e);
+                        break;
                     }
                 }
-                Err(e) => failed.push((name, e)),
+            }
+            let result = match bad {
+                Some(e) => Err(std::io::Error::other(e.to_string())),
+                None => write_updates(dir, &name, &path, state, &appended),
+            };
+            match result {
+                Ok(new_state) => {
+                    if new_state.log && new_state.grown >= COMPACT_AFTER {
+                        compact.push(name.clone());
+                    }
+                    self.lock().files.insert(name, new_state);
+                }
+                Err(e) => {
+                    let mut g = self.lock();
+                    let pending = g.pending.entry(name.clone()).or_default();
+                    pending.splice(0..0, updates);
+                    g.dirty.insert(name.clone());
+                    failed.push((name, e));
+                }
             }
         }
-        if !failed.is_empty() {
-            self.lock()
-                .dirty
-                .extend(failed.iter().map(|(n, _)| n.clone()));
-        }
         drop(disk);
+        for name in compact {
+            let _ = self.compact(&name);
+        }
         failed
+    }
+}
+
+/// Append `appended` frames to one map's file, converting a legacy whole
+/// snapshot or creating a new journal atomically. Caller holds the map disk
+/// lock; the legacy conversion rereads the file while no writer can change it.
+fn write_updates(
+    dir: &Path,
+    name: &str,
+    path: &Path,
+    state: Option<FileState>,
+    appended: &[u8],
+) -> std::io::Result<FileState> {
+    let file = hex(name.as_bytes());
+    let read_stamp =
+        |path: &Path| stamp_of(path).ok_or_else(|| std::io::Error::other("map file vanished"));
+    match state {
+        Some(prev) if prev.log => {
+            let mut f = OpenOptions::new().write(true).open(path)?;
+            let len = f.metadata()?.len();
+            if len > prev.end {
+                // Cut a torn tail from an earlier crash before appending.
+                f.set_len(prev.end)?;
+            }
+            f.seek(std::io::SeekFrom::Start(prev.end))?;
+            f.write_all(appended)?;
+            f.sync_data()?;
+            let end = prev.end + appended.len() as u64;
+            Ok(FileState {
+                stamp: read_stamp(path)?,
+                log: true,
+                end,
+                grown: prev.grown + appended.len() as u64,
+            })
+        }
+        Some(_) => {
+            // Legacy snapshot: keep its bytes as the first frame, then our
+            // updates. Written atomically so a crash keeps the old file.
+            let old = std::fs::read(path)?;
+            let mut bytes =
+                Vec::with_capacity(MAGIC.len() + FRAME_HEADER + old.len() + appended.len());
+            bytes.extend_from_slice(MAGIC);
+            let first = frame(&old).map_err(|e| std::io::Error::other(e.to_string()))?;
+            bytes.extend_from_slice(&first);
+            bytes.extend_from_slice(appended);
+            write_atomic(dir, &file, &bytes)?;
+            Ok(FileState {
+                stamp: read_stamp(path)?,
+                log: true,
+                end: bytes.len() as u64,
+                grown: appended.len() as u64,
+            })
+        }
+        None => {
+            let mut bytes = Vec::with_capacity(MAGIC.len() + appended.len());
+            bytes.extend_from_slice(MAGIC);
+            bytes.extend_from_slice(appended);
+            write_atomic(dir, &file, &bytes)?;
+            Ok(FileState {
+                stamp: read_stamp(path)?,
+                log: true,
+                end: bytes.len() as u64,
+                grown: appended.len() as u64,
+            })
+        }
     }
 }
 
@@ -627,6 +890,118 @@ mod tests {
         let c = Maps::open(dir.clone()).unwrap();
         let keys: Vec<String> = c.entries("m").into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, vec!["a", "a2", "b", "b2"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_append_without_rewriting_the_whole_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-append-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Maps::open(dir.clone()).unwrap();
+        m.set("m", "big", vec![3u8; 256 * 1024]).unwrap();
+        assert!(m.flush().is_empty());
+        let path = dir.join(hex(b"m"));
+        let before = std::fs::metadata(&path).unwrap();
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            before.ino()
+        };
+        m.set("m", "small", b"x".to_vec()).unwrap();
+        assert!(m.flush().is_empty());
+        let after = std::fs::metadata(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                inode,
+                after.ino(),
+                "flush appended, did not replace the file"
+            );
+        }
+        assert!(
+            after.len() < before.len() + 1024,
+            "a small update appended a small frame: {} -> {}",
+            before.len(),
+            after.len()
+        );
+        drop(m);
+        let m = Maps::open(dir.clone()).unwrap();
+        assert_eq!(m.get("m", "big"), Some(vec![3u8; 256 * 1024]));
+        assert_eq!(m.get("m", "small"), Some(b"x".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_snapshot_is_read_then_migrated_to_a_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-legacy-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = LoroDoc::new();
+        doc.get_map("m")
+            .insert("old", LoroValue::from(b"1".to_vec()))
+            .unwrap();
+        doc.commit();
+        let snapshot = doc.export(ExportMode::Snapshot).unwrap();
+        let path = dir.join(hex(b"m"));
+        write_atomic(&dir, &hex(b"m"), &snapshot).unwrap();
+
+        let m = Maps::open(dir.clone()).unwrap();
+        assert_eq!(m.get("m", "old"), Some(b"1".to_vec()));
+        m.set("m", "new", b"2".to_vec()).unwrap();
+        assert!(m.flush().is_empty());
+        assert!(std::fs::read(&path).unwrap().starts_with(MAGIC));
+        drop(m);
+        let m = Maps::open(dir.clone()).unwrap();
+        assert_eq!(
+            m.entries("m"),
+            vec![
+                ("new".to_string(), b"2".to_vec()),
+                ("old".to_string(), b"1".to_vec())
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_journal_tail_is_discarded_and_repaired_by_the_next_append() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-torn-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Maps::open(dir.clone()).unwrap();
+        m.set("m", "k", b"1".to_vec()).unwrap();
+        assert!(m.flush().is_empty());
+        drop(m);
+        let path = dir.join(hex(b"m"));
+        let good = std::fs::read(&path).unwrap();
+        let mut torn = good.clone();
+        torn.extend_from_slice(&[0, 0, 0, 10, 9, 8, 7]);
+        std::fs::write(&path, &torn).unwrap();
+
+        let m = Maps::open(dir.clone()).unwrap();
+        assert_eq!(m.get("m", "k"), Some(b"1".to_vec()));
+        m.set("m", "k2", b"2".to_vec()).unwrap();
+        assert!(m.flush().is_empty());
+        drop(m);
+        let repaired = std::fs::read(&path).unwrap();
+        assert!(
+            repaired.len() > good.len(),
+            "new frame was appended after the cut"
+        );
+        let m = Maps::open(dir.clone()).unwrap();
+        assert_eq!(m.get("m", "k"), Some(b"1".to_vec()));
+        assert_eq!(m.get("m", "k2"), Some(b"2".to_vec()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
