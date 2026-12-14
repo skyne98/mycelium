@@ -1099,6 +1099,25 @@ impl Shared {
         self.share(name, update).await
     }
 
+    pub async fn map_remove_many(self: &Arc<Self>, name: &str, keys: &[String]) -> Result<()> {
+        let update = self.maps.remove_many(name, keys)?;
+        for key in keys {
+            let _ = self
+                .map_tx
+                .send((name.to_string(), key.as_bytes().to_vec()));
+        }
+        self.share(name, update).await
+    }
+
+    /// Rewrite a local map's snapshot with only its live values. Refused on
+    /// a networked node: other members may still need the dropped history.
+    pub async fn map_compact(self: &Arc<Self>, name: &str) -> Result<()> {
+        if self.mesh.is_some() {
+            return Err("map compaction is only for a local node".into());
+        }
+        self.maps.compact(name)
+    }
+
     pub fn map_get(&self, name: &str, key: &str) -> Option<Vec<u8>> {
         self.maps.get(name, key)
     }

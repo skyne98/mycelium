@@ -262,6 +262,42 @@ impl Maps {
         self.edit(name, |m| m.delete(key))
     }
 
+    /// Deletes every key in one edit, so peers and disk see one update.
+    pub fn remove_many(&self, name: &str, keys: &[String]) -> Result<Vec<u8>> {
+        self.edit(name, |m| {
+            for key in keys {
+                m.delete(key)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Rewrites the snapshot with only the current state, dropping history.
+    /// For a local map whose old versions no peer still needs; a big map
+    /// shrinks to its live values.
+    pub fn compact(&self, name: &str) -> Result<()> {
+        let _disk = self.disk()?;
+        let mut g = self.lock();
+        self.refresh(&mut g, name)?;
+        let state = {
+            let doc = g.doc(name)?;
+            doc.export(ExportMode::StateOnly(None))?
+        };
+        let fresh = LoroDoc::new();
+        fresh.set_peer_id(crate::raft::random_u64() >> 1)?;
+        fresh.import(&state)?;
+        g.docs.insert(name.to_string(), fresh);
+        g.dirty.remove(name);
+        if let Some(dir) = &self.dir {
+            let file = hex(name.as_bytes());
+            write_atomic(dir, &file, &state)?;
+            if let Some(stamp) = stamp_of(&dir.join(&file)) {
+                g.stamps.insert(name.to_string(), stamp);
+            }
+        }
+        Ok(())
+    }
+
     pub fn get(&self, name: &str, key: &str) -> Option<Vec<u8>> {
         let _disk = self.disk().ok()?;
         let mut g = self.lock();
@@ -535,6 +571,36 @@ mod tests {
         drop(a);
         let a = Maps::open(dir).unwrap();
         assert_eq!(a.entries("m"), vec![("kept".to_string(), b"2".to_vec())]);
+    }
+
+    #[test]
+    fn remove_many_compacts_and_leaves_other_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-compact-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Maps::open(dir.clone()).unwrap();
+        m.set("m", "keep", b"small".to_vec()).unwrap();
+        for i in 0..8 {
+            m.set("m", &format!("big/{i}"), vec![7u8; 64 * 1024])
+                .unwrap();
+        }
+        assert!(m.flush().is_empty());
+        let keys: Vec<String> = (0..8).map(|i| format!("big/{i}")).collect();
+        m.remove_many("m", &keys).unwrap();
+        assert!(m.flush().is_empty());
+        m.compact("m").unwrap();
+        let on_disk = std::fs::metadata(dir.join(hex(b"m"))).unwrap().len();
+        assert!(on_disk < 32 * 1024, "history compacted: {on_disk} bytes");
+        drop(m);
+        let m = Maps::open(dir.clone()).unwrap();
+        assert_eq!(
+            m.entries("m"),
+            vec![("keep".to_string(), b"small".to_vec())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

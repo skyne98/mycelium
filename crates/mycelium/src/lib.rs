@@ -807,6 +807,27 @@ impl Backend {
         }
     }
 
+    async fn map_remove_many(&self, name: &str, keys: &[String]) -> Result<()> {
+        match self {
+            Backend::Local(s) => s.map_remove_many(name, keys).await,
+            Backend::Remote(r) => {
+                for key in keys {
+                    r.call(node::MAP_REMOVE, parts(&[name.as_bytes(), key.as_bytes()]))
+                        .await
+                        .map(drop)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn map_compact(&self, name: &str) -> Result<()> {
+        match self {
+            Backend::Local(s) => s.map_compact(name).await,
+            Backend::Remote(_) => Err("map compaction is local-only".into()),
+        }
+    }
+
     async fn map_get(&self, name: &str, key: &str) -> Result<Option<Vec<u8>>> {
         match self {
             Backend::Local(s) => Ok(s.map_get(name, key)),
@@ -1074,6 +1095,21 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Map<K, V>
             .backend
             .map_remove(&self.name, &key_text(key)?)
             .await
+    }
+
+    /// Removes every key with one edit and one flush to disk.
+    pub async fn remove_many(&self, keys: &[K]) -> Result<()> {
+        let keys: Vec<String> = keys
+            .iter()
+            .map(key_text)
+            .collect::<Result<Vec<_>>>()?;
+        self.db.backend.map_remove_many(&self.name, &keys).await
+    }
+
+    /// Drops this map's history, keeping only its current state. Local nodes
+    /// only: peers' old versions are no longer mergeable afterwards.
+    pub async fn compact(&self) -> Result<()> {
+        self.db.backend.map_compact(&self.name).await
     }
 
     /// This replica's view. None also when the value was written as another type.
