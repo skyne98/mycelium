@@ -7,8 +7,10 @@ use crate::wal::write_atomic;
 use crate::Result;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroResult, LoroValue, ValueOrContainer, VersionVector};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 /// Longest map name, in bytes. A map is saved under its name in hex, plus
 /// `.tmp` while it is written; 125 bytes is the most that fits the usual
@@ -28,16 +30,56 @@ fn check_name(name: &str) -> Result<()> {
 pub(crate) struct Maps {
     inner: Mutex<Inner>,
     dir: Option<PathBuf>,
-    /// One flush at a time: they share temp files, and a later snapshot must
-    /// not be overwritten by an earlier one.
-    flushing: Mutex<()>,
+    /// Serializes this process's file operations (the file lock alone is per
+    /// open file, so two threads sharing it would not exclude each other).
+    ops: Mutex<()>,
+    /// Cross-process lock for the snapshots under `dir`.
+    lock_file: Option<File>,
 }
 
 struct Inner {
     docs: HashMap<String, LoroDoc>,
     dirty: HashSet<String>,
+    /// Identity of each map's file as last read or written, so another
+    /// process's write is noticed and merged in before reading or writing.
+    stamps: HashMap<String, Stamp>,
     /// Random per process: loro needs every concurrent writer to be distinct.
     peer: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        },
+    })
+}
+
+/// Holds the cross-process lock and this process's ops mutex for one call.
+struct Disk<'a> {
+    _ops: MutexGuard<'a, ()>,
+    file: Option<&'a File>,
+}
+
+impl Drop for Disk<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.file {
+            let _ = file.unlock();
+        }
+    }
 }
 
 impl Inner {
@@ -77,33 +119,64 @@ impl Maps {
             inner: Mutex::new(Inner {
                 docs: HashMap::new(),
                 dirty: HashSet::new(),
+                stamps: HashMap::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
             dir: None,
-            flushing: Mutex::new(()),
+            ops: Mutex::new(()),
+            lock_file: None,
         }
     }
 
-    /// Load every snapshot under `dir`; later flushes write there.
+    /// Load every snapshot under `dir`; later flushes write there. Any
+    /// number of processes may open the same `dir`: operations take a file
+    /// lock, merge whatever another process wrote since the last look, and
+    /// write their snapshot back whole.
     pub fn open(dir: PathBuf) -> Result<Self> {
-        let maps = Self {
-            dir: Some(dir.clone()),
-            ..Self::memory()
-        };
         std::fs::create_dir_all(&dir)?;
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            let Some(name) = path
-                .file_name()
-                .and_then(|f| f.to_str())
-                .filter(|f| !f.ends_with(".tmp"))
-                .and_then(unhex)
-                .and_then(|b| String::from_utf8(b).ok())
-            else {
-                continue;
-            };
-            let bytes = std::fs::read(&path)?;
-            maps.lock().doc(&name)?.import(&bytes)?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(dir.join(".lock"))?;
+        let maps = Self {
+            inner: Mutex::new(Inner {
+                docs: HashMap::new(),
+                dirty: HashSet::new(),
+                stamps: HashMap::new(),
+                peer: crate::raft::random_u64() >> 1,
+            }),
+            dir: Some(dir.clone()),
+            ops: Mutex::new(()),
+            lock_file: Some(lock_file),
+        };
+        {
+            let _disk = maps.disk()?;
+            let mut g = maps.lock();
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+                    continue;
+                };
+                if file.ends_with(".tmp") {
+                    // A temp left by a dead writer; the lock is held, so no
+                    // live writer owns it.
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                let Some(name) = unhex(file).and_then(|b| String::from_utf8(b).ok()) else {
+                    continue;
+                };
+                let Some(stamp) = stamp_of(&path) else {
+                    continue;
+                };
+                let bytes = std::fs::read(&path)?;
+                {
+                    let doc = g.doc(&name)?;
+                    doc.import(&bytes)?;
+                }
+                g.stamps.insert(name, stamp);
+            }
         }
         Ok(maps)
     }
@@ -112,9 +185,64 @@ impl Maps {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn disk(&self) -> Result<Disk<'_>> {
+        let ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = &self.lock_file {
+            file.lock()?;
+        }
+        Ok(Disk {
+            _ops: ops,
+            file: self.lock_file.as_ref(),
+        })
+    }
+
+    /// Merge the map's current snapshot on disk into memory if another
+    /// process wrote it since this process last read or wrote it.
+    fn refresh(&self, g: &mut Inner, name: &str) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        let path = dir.join(hex(name.as_bytes()));
+        let Some(stamp) = stamp_of(&path) else {
+            g.stamps.remove(name);
+            return Ok(());
+        };
+        if g.stamps.get(name) == Some(&stamp) {
+            return Ok(());
+        }
+        let bytes = std::fs::read(&path)?;
+        {
+            let doc = g.doc(name)?;
+            doc.import(&bytes)?;
+        }
+        g.stamps.insert(name.to_string(), stamp);
+        Ok(())
+    }
+
+    fn refresh_all(&self, g: &mut Inner) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            let Some(name) = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(unhex)
+                .and_then(|b| String::from_utf8(b).ok())
+            else {
+                continue;
+            };
+            self.refresh(g, &name)?;
+        }
+        Ok(())
+    }
+
     /// Returns the update to push to peers.
     fn edit(&self, name: &str, f: impl FnOnce(&LoroMap) -> LoroResult<()>) -> Result<Vec<u8>> {
+        let _disk = self.disk()?;
         let mut g = self.lock();
+        self.refresh(&mut g, name)?;
         let update = {
             let doc = g.doc(name)?;
             let before = doc.oplog_vv();
@@ -135,11 +263,18 @@ impl Maps {
     }
 
     pub fn get(&self, name: &str, key: &str) -> Option<Vec<u8>> {
-        value(self.lock().docs.get(name)?.get_map("m").get(key)?)
+        let _disk = self.disk().ok()?;
+        let mut g = self.lock();
+        self.refresh(&mut g, name).ok()?;
+        value(g.docs.get(name)?.get_map("m").get(key)?)
     }
 
     pub fn entries(&self, name: &str) -> Vec<(String, Vec<u8>)> {
-        let g = self.lock();
+        let Ok(_disk) = self.disk() else {
+            return Vec::new();
+        };
+        let mut g = self.lock();
+        let _ = self.refresh(&mut g, name);
         let mut out = Vec::new();
         if let Some(doc) = g.docs.get(name) {
             doc.get_map("m").for_each(|k, v| {
@@ -156,7 +291,9 @@ impl Maps {
     // ponytail: diffs the whole map per import; use loro's event API if maps
     // get large.
     pub fn import(&self, name: &str, update: &[u8]) -> Result<Vec<String>> {
+        let _disk = self.disk()?;
         let mut g = self.lock();
+        self.refresh(&mut g, name)?;
         let changed = {
             let doc = g.doc(name)?;
             let before = values(doc);
@@ -180,7 +317,9 @@ impl Maps {
 
     /// `parts[name, version, ...]` for every map held here.
     pub fn versions(&self) -> Vec<u8> {
-        let g = self.lock();
+        let _disk = self.disk().ok();
+        let mut g = self.lock();
+        let _ = self.refresh_all(&mut g);
         let vvs: Vec<(String, Vec<u8>)> = g
             .docs
             .iter()
@@ -201,7 +340,9 @@ impl Maps {
             let name = b.text()?;
             theirs.insert(name, VersionVector::decode(b.take()?).unwrap_or_default());
         }
-        let g = self.lock();
+        let _disk = self.disk()?;
+        let mut g = self.lock();
+        self.refresh_all(&mut g)?;
         let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, doc) in &g.docs {
             let empty = VersionVector::default();
@@ -252,24 +393,38 @@ impl Maps {
         let Some(dir) = &self.dir else {
             return Vec::new();
         };
-        let _one = self.flushing.lock().unwrap_or_else(|e| e.into_inner());
-        let mut failed = Vec::new();
-        let snaps: Vec<(String, Vec<u8>)> = {
-            let mut g = self.lock();
-            let names: Vec<String> = g.dirty.drain().collect();
-            let mut out = Vec::new();
-            for n in names {
-                let Some(d) = g.docs.get(&n) else { continue };
-                match d.export(ExportMode::Snapshot) {
-                    Ok(snap) => out.push((n, snap)),
-                    Err(e) => failed.push((n, std::io::Error::other(e.to_string()))),
-                }
-            }
-            out
+        let disk = match self.disk() {
+            Ok(d) => d,
+            Err(e) => return vec![(".".to_string(), std::io::Error::other(e.to_string()))],
         };
-        for (name, snap) in snaps {
-            if let Err(e) = write_atomic(dir, &hex(name.as_bytes()), &snap) {
-                failed.push((name, e));
+        let mut failed = Vec::new();
+        let names: Vec<String> = self.lock().dirty.drain().collect();
+        for name in names {
+            // Merge any other process's write first, so this snapshot keeps
+            // their edits instead of overwriting them.
+            let snap = {
+                let mut g = self.lock();
+                if let Err(e) = self.refresh(&mut g, &name) {
+                    failed.push((name.clone(), std::io::Error::other(e.to_string())));
+                    continue;
+                }
+                let Some(d) = g.docs.get(&name) else { continue };
+                match d.export(ExportMode::Snapshot) {
+                    Ok(snap) => snap,
+                    Err(e) => {
+                        failed.push((name.clone(), std::io::Error::other(e.to_string())));
+                        continue;
+                    }
+                }
+            };
+            let called = hex(name.as_bytes());
+            match write_atomic(dir, &called, &snap) {
+                Ok(()) => {
+                    if let Some(stamp) = stamp_of(&dir.join(&called)) {
+                        self.lock().stamps.insert(name, stamp);
+                    }
+                }
+                Err(e) => failed.push((name, e)),
             }
         }
         if !failed.is_empty() {
@@ -277,6 +432,7 @@ impl Maps {
                 .dirty
                 .extend(failed.iter().map(|(n, _)| n.clone()));
         }
+        drop(disk);
         failed
     }
 }
@@ -379,5 +535,32 @@ mod tests {
         drop(a);
         let a = Maps::open(dir).unwrap();
         assert_eq!(a.entries("m"), vec![("kept".to_string(), b"2".to_vec())]);
+    }
+
+    #[test]
+    fn two_handles_on_one_dir_merge_instead_of_clobbering() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-shared-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Maps::open(dir.clone()).unwrap();
+        let b = Maps::open(dir.clone()).unwrap();
+        a.set("m", "a", b"1".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        b.set("m", "b", b"2".to_vec()).unwrap();
+        assert!(b.flush().is_empty(), "b kept a's key when it flushed");
+        assert_eq!(b.get("m", "a"), Some(b"1".to_vec()));
+        assert_eq!(a.get("m", "b"), Some(b"2".to_vec()));
+        // Both wrote from stale replicas: the merge keeps every key.
+        a.set("m", "a2", b"x".to_vec()).unwrap();
+        b.set("m", "b2", b"y".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        assert!(b.flush().is_empty());
+        let c = Maps::open(dir.clone()).unwrap();
+        let keys: Vec<String> = c.entries("m").into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec!["a", "a2", "b", "b2"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
