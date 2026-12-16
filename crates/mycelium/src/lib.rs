@@ -52,6 +52,7 @@ pub mod faults;
 mod identity;
 mod maps;
 mod mesh;
+mod mmap;
 mod node;
 mod presence;
 mod raft;
@@ -858,6 +859,21 @@ impl Backend {
         }
     }
 
+    async fn map_keys(&self, name: &str) -> Result<Vec<String>> {
+        match self {
+            Backend::Local(s) => Ok(s.map_keys(name)),
+            Backend::Remote(r) => {
+                let out = r.call(node::MAP_KEYS, parts(&[name.as_bytes()])).await?;
+                let mut b = Blobs::new(&out);
+                let mut v = Vec::new();
+                while !b.is_empty() {
+                    v.push(b.text()?);
+                }
+                Ok(v)
+            }
+        }
+    }
+
     async fn map_watch(&self, name: &str) -> Result<mpsc::Receiver<(String, Option<Vec<u8>>)>> {
         match self {
             Backend::Local(s) => Ok(s.map_watch(name.to_string())),
@@ -1099,10 +1115,7 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Map<K, V>
 
     /// Removes every key with one edit and one flush to disk.
     pub async fn remove_many(&self, keys: &[K]) -> Result<()> {
-        let keys: Vec<String> = keys
-            .iter()
-            .map(key_text)
-            .collect::<Result<Vec<_>>>()?;
+        let keys: Vec<String> = keys.iter().map(key_text).collect::<Result<Vec<_>>>()?;
         self.db.backend.map_remove_many(&self.name, &keys).await
     }
 
@@ -1132,6 +1145,20 @@ impl<K: Serialize + DeserializeOwned, V: Serialize + DeserializeOwned> Map<K, V>
                 continue;
             };
             out.push((k, v));
+        }
+        Ok(out)
+    }
+
+    /// Every key present in this map, sorted by encoded key, without cloning
+    /// or decoding values.
+    pub async fn keys(&self) -> Result<Vec<K>> {
+        let mut out = Vec::new();
+        for k in self.db.backend.map_keys(&self.name).await? {
+            let Some(kb) = maps::unhex(&k) else { continue };
+            let Ok((k, _)) = bincode::serde::decode_from_slice::<K, _>(&kb, standard()) else {
+                continue;
+            };
+            out.push(k);
         }
         Ok(out)
     }

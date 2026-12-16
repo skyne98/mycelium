@@ -9,6 +9,7 @@
 
 use crate::maps::{hex, unhex, MAX_MAP_NAME};
 use crate::mesh::DeviceId;
+use crate::mmap::MappedFile;
 use crate::transport::{parts, Blobs};
 use crate::wal::write_atomic;
 use crate::Result;
@@ -119,6 +120,7 @@ fn str_value(v: ValueOrContainer) -> Option<String> {
 
 struct Inner {
     docs: HashMap<String, LoroDoc>,
+    loaded: HashSet<String>,
     dirty: HashSet<String>,
     peer: u64,
 }
@@ -154,6 +156,7 @@ impl Docs {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 docs: HashMap::new(),
+                loaded: HashSet::new(),
                 dirty: HashSet::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
@@ -164,20 +167,54 @@ impl Docs {
         })
     }
 
+    /// Open `dir` for lazy doc access: persisted snapshots are memory-mapped
+    /// and imported on first access to each doc rather than eagerly on startup.
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
-        let store = Arc::new(Self {
+        std::fs::create_dir_all(&dir)?;
+        Ok(Arc::new(Self {
             inner: Mutex::new(Inner {
                 docs: HashMap::new(),
+                loaded: HashSet::new(),
                 dirty: HashSet::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
-            dir: Some(dir.clone()),
+            dir: Some(dir),
             flushing: Mutex::new(()),
             updates: broadcast::channel(1024).0,
             interests: Mutex::new(HashMap::new()),
-        });
-        std::fs::create_dir_all(&dir)?;
-        for entry in std::fs::read_dir(&dir)? {
+        }))
+    }
+
+    fn ensure_loaded(&self, g: &mut Inner, name: &str) -> Result<()> {
+        if g.loaded.contains(name) || g.docs.contains_key(name) {
+            return Ok(());
+        }
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        if name.is_empty() || name.len() > MAX_MAP_NAME {
+            return Ok(());
+        }
+        let path = dir.join(hex(name.as_bytes()));
+        match MappedFile::open(&path) {
+            Ok(mapped) => {
+                g.doc(name)?.import(&mapped)?;
+                g.loaded.insert(name.to_string());
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                g.loaded.insert(name.to_string());
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn ensure_all_loaded(&self, g: &mut Inner) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
             let Some(name) = path
                 .file_name()
@@ -188,10 +225,9 @@ impl Docs {
             else {
                 continue;
             };
-            let bytes = std::fs::read(&path)?;
-            store.lock().doc(&name)?.import(&bytes)?;
+            self.ensure_loaded(g, &name)?;
         }
-        Ok(store)
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -234,6 +270,7 @@ impl Docs {
     ) -> Result<Vec<u8>> {
         let update = {
             let mut g = self.lock();
+            self.ensure_loaded(&mut g, name)?;
             let doc = g.doc(name)?;
             let before = doc.oplog_vv();
             f(doc)?;
@@ -295,7 +332,8 @@ impl Docs {
     }
 
     pub fn text_get(&self, name: &str) -> String {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         g.docs
             .get(name)
             .map(|d| d.get_text(ROOT_TEXT).to_string())
@@ -332,7 +370,8 @@ impl Docs {
     }
 
     pub fn list_items(&self, name: &str) -> Vec<Vec<u8>> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         let Some(doc) = g.docs.get(name) else {
             return Vec::new();
         };
@@ -355,7 +394,8 @@ impl Docs {
     }
 
     pub fn counter_value(&self, name: &str) -> i64 {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         g.docs
             .get(name)
             .map(|d| d.get_counter(ROOT_COUNTER).get_value().round() as i64)
@@ -385,12 +425,14 @@ impl Docs {
     }
 
     pub fn map_get(&self, name: &str, key: &str) -> Option<Vec<u8>> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         bin_value(g.docs.get(name)?.get_map(ROOT_MAP).get(key)?)
     }
 
     pub fn map_entries(&self, name: &str) -> HashMap<String, Vec<u8>> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         let mut out = HashMap::new();
         if let Some(doc) = g.docs.get(name) {
             doc.get_map(ROOT_MAP).for_each(|k, v| {
@@ -420,7 +462,8 @@ impl Docs {
     }
 
     pub fn nested_map_get(&self, name: &str, sub_map: &str, key: &str) -> Option<Vec<u8>> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         let doc = g.docs.get(name)?;
         match doc.get_map(ROOT_MAP).get(sub_map)? {
             ValueOrContainer::Container(c) => bin_value(c.into_map().ok()?.get(key)?),
@@ -445,7 +488,8 @@ impl Docs {
     }
 
     pub fn nested_text_get(&self, name: &str, field: &str) -> String {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         let Some(doc) = g.docs.get(name) else {
             return String::new();
         };
@@ -459,7 +503,8 @@ impl Docs {
 
     /// Last writer `DeviceId` recorded for `key` (or container name like `"t"`, `"l"`, `"c"`).
     pub fn writer(&self, name: &str, key: &str) -> Option<DeviceId> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         let v = g.docs.get(name)?.get_map(WRITERS_MAP).get(key)?;
         str_value(v).map(DeviceId)
     }
@@ -468,7 +513,8 @@ impl Docs {
 
     /// Current version vector of `name`, encoded. Empty if the doc does not exist yet.
     pub fn version_vector(&self, name: &str) -> Vec<u8> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_loaded(&mut g, name);
         g.docs
             .get(name)
             .map(|d| d.oplog_vv().encode())
@@ -482,7 +528,8 @@ impl Docs {
         } else {
             VersionVector::decode(their_vv_bytes).unwrap_or_default()
         };
-        let g = self.lock();
+        let mut g = self.lock();
+        self.ensure_loaded(&mut g, name)?;
         let Some(doc) = g.docs.get(name) else {
             return Ok(Vec::new());
         };
@@ -494,7 +541,8 @@ impl Docs {
 
     /// Export the full state of `name` (used to push local offline edits on reconnect).
     pub fn export_all(&self, name: &str) -> Result<Vec<u8>> {
-        let g = self.lock();
+        let mut g = self.lock();
+        self.ensure_loaded(&mut g, name)?;
         let Some(doc) = g.docs.get(name) else {
             return Ok(Vec::new());
         };
@@ -510,6 +558,7 @@ impl Docs {
         }
         let applied = {
             let mut g = self.lock();
+            self.ensure_loaded(&mut g, name)?;
             let doc = g.doc(name)?;
             let before = doc.oplog_vv();
             doc.import(update)?;
@@ -532,7 +581,8 @@ impl Docs {
 
     /// `parts[name, vv, ...]` for every doc held here (cluster anti-entropy).
     pub fn all_versions(&self) -> Vec<u8> {
-        let g = self.lock();
+        let mut g = self.lock();
+        let _ = self.ensure_all_loaded(&mut g);
         let vvs: Vec<(String, Vec<u8>)> = g
             .docs
             .iter()
@@ -553,7 +603,8 @@ impl Docs {
             let name = b.text()?;
             theirs.insert(name, VersionVector::decode(b.take()?).unwrap_or_default());
         }
-        let g = self.lock();
+        let mut g = self.lock();
+        self.ensure_all_loaded(&mut g)?;
         let mut updates: Vec<(String, Vec<u8>)> = Vec::new();
         for (name, doc) in &g.docs {
             let empty = VersionVector::default();
@@ -1053,6 +1104,29 @@ mod tests {
         for n in &nodes {
             n.shutdown();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_loads_docs_lazily_on_first_access() {
+        let dir = fresh_dir("lazy");
+        let dev = DeviceId::from("d0");
+        let docs = Docs::open(dir.clone()).unwrap();
+        docs.text_insert("one", 0, "hello", &dev).unwrap();
+        docs.text_insert("two", 0, "world", &dev).unwrap();
+        assert!(docs.flush().is_empty());
+        drop(docs);
+
+        let docs = Docs::open(dir.clone()).unwrap();
+        assert!(!docs.has_doc("one"), "open must not eagerly import one");
+        assert!(!docs.has_doc("two"), "open must not eagerly import two");
+
+        assert_eq!(docs.text_get("one"), "hello");
+        assert!(docs.has_doc("one"));
+        assert!(!docs.has_doc("two"), "reading one must not load two");
+
+        assert_eq!(docs.text_get("two"), "world");
+        assert!(docs.has_doc("two"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

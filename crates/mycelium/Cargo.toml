@@ -22,6 +22,7 @@ ring = "0.17"
 aws-lc-rs = "1"
 zeroize = "1"
 quinn-proto = "0.11"
+libc = "0.2"
 
 [features]
 # Lets test harnesses cut links between members (`mycelium::faults`).

@@ -44,6 +44,7 @@ pub(crate) const MEMBERS: u8 = 9;
 pub(crate) const TRIM: u8 = 10;
 pub(crate) const FIRST: u8 = 11;
 pub(crate) const STATUS: u8 = 12;
+pub(crate) const MAP_KEYS: u8 = 13;
 // Peer requests: only from a member of the cluster.
 const VOTE: u8 = 20;
 const APPEND_ENTRIES: u8 = 21;
@@ -1126,6 +1127,10 @@ impl Shared {
         self.maps.entries(name)
     }
 
+    pub fn map_keys(&self, name: &str) -> Vec<String> {
+        self.maps.keys(name)
+    }
+
     fn map_import(&self, name: &str, update: &[u8]) -> Result<()> {
         for key in self.maps.import(name, update)? {
             let _ = self.map_tx.send((name.to_string(), key.into_bytes()));
@@ -1148,9 +1153,7 @@ impl Shared {
                     Ok((n, k)) if n == name => vec![String::from_utf8_lossy(&k).into_owned()],
                     Ok(_) => continue,
                     // Fell behind: report every key, so nothing is missed.
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        s.maps.entries(&name).into_iter().map(|(k, _)| k).collect()
-                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => s.maps.keys(&name),
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
                 for k in keys {
@@ -2128,6 +2131,11 @@ impl Shared {
                     .iter()
                     .flat_map(|(k, v)| [k.as_bytes(), v.as_slice()])
                     .collect();
+                return Ok(parts(&pieces));
+            }
+            MAP_KEYS => {
+                let keys = self.maps.keys(&b.text()?);
+                let pieces: Vec<&[u8]> = keys.iter().map(String::as_bytes).collect();
                 return Ok(parts(&pieces));
             }
             MEMBERS => return Ok(encode_members(&self.members())),

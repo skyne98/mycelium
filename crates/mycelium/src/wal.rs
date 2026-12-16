@@ -6,8 +6,9 @@
 //! `state` and `snapshot` are replaced atomically: temp file, fsync, rename,
 //! fsync the directory.
 
+use crate::mmap::MappedFile;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -100,37 +101,41 @@ impl Wal {
             .read(true)
             .append(true)
             .open(&path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        if bytes.is_empty() {
+        if file.metadata()?.len() == 0 {
             file.write_all(&header(0))?;
             file.sync_all()?;
-            bytes.extend_from_slice(&header(0));
         }
-        if bytes.len() < LOG_HEADER || &bytes[..8] != LOG_MAGIC {
-            return Err(io::Error::other(format!(
-                "{} is not a mycelium log",
-                path.display()
-            )));
-        }
-        let base = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-
-        let mut entries = Vec::new();
-        let mut offsets = Vec::new();
-        let mut at = LOG_HEADER;
-        while bytes.len() >= at + RECORD_HEADER {
-            let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
-            let crc = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap());
-            let body = at + RECORD_HEADER;
-            if len < 8 || bytes.len() < body + len || crc32(&bytes[body..body + len]) != crc {
-                break;
+        // Memory-map the WAL so large logs scan straight from page cache without
+        // allocating a second full-file heap buffer, and drop the mapping before
+        // any torn-tail truncation.
+        let (base, entries, offsets, at, file_len) = {
+            let bytes = MappedFile::from_file(&file)?;
+            if bytes.len() < LOG_HEADER || &bytes[..8] != LOG_MAGIC {
+                return Err(io::Error::other(format!(
+                    "{} is not a mycelium log",
+                    path.display()
+                )));
             }
-            let term = u64::from_be_bytes(bytes[body..body + 8].try_into().unwrap());
-            entries.push((term, bytes[body + 8..body + len].to_vec()));
-            offsets.push(at as u64);
-            at = body + len;
-        }
-        if at != bytes.len() {
+            let base = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+
+            let mut entries = Vec::new();
+            let mut offsets = Vec::new();
+            let mut at = LOG_HEADER;
+            while bytes.len() >= at + RECORD_HEADER {
+                let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                let crc = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap());
+                let body = at + RECORD_HEADER;
+                if len < 8 || bytes.len() < body + len || crc32(&bytes[body..body + len]) != crc {
+                    break;
+                }
+                let term = u64::from_be_bytes(bytes[body..body + 8].try_into().unwrap());
+                entries.push((term, bytes[body + 8..body + len].to_vec()));
+                offsets.push(at as u64);
+                at = body + len;
+            }
+            (base, entries, offsets, at, bytes.len())
+        };
+        if at != file_len {
             // Torn tail from a crash mid-write: nothing after it was acknowledged.
             file.set_len(at as u64)?;
             file.sync_all()?;
@@ -273,7 +278,7 @@ pub(crate) fn write_snapshot(dir: &Path, s: &Snapshot) -> io::Result<()> {
 }
 
 pub(crate) fn read_snapshot(dir: &Path) -> io::Result<Option<Snapshot>> {
-    let bytes = match std::fs::read(dir.join("snapshot")) {
+    let bytes = match MappedFile::open(&dir.join("snapshot")) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -282,14 +287,13 @@ pub(crate) fn read_snapshot(dir: &Path) -> io::Result<Option<Snapshot>> {
     if bytes.len() < 28 || &bytes[..8] != SNAP_MAGIC {
         return Err(io::Error::other("snapshot file is damaged"));
     }
-    let data = bytes[28..].to_vec();
-    if crc32(&data) != u32::from_be_bytes(bytes[24..28].try_into().unwrap()) {
+    if crc32(&bytes[28..]) != u32::from_be_bytes(bytes[24..28].try_into().unwrap()) {
         return Err(io::Error::other("snapshot checksum mismatch"));
     }
     Ok(Some(Snapshot {
         index: u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
         term: u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
-        data,
+        data: bytes[28..].to_vec(),
     }))
 }
 

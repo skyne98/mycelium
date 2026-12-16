@@ -2,13 +2,14 @@
 //! to every peer at once, and a pull every second repairs whatever a push
 //! missed, so replicas converge after any partition without a coordinator.
 
+use crate::mmap::MappedFile;
 use crate::transport::{parts, Blobs};
 use crate::wal::write_atomic;
 use crate::Result;
 use loro::{ExportMode, LoroDoc, LoroMap, LoroResult, LoroValue, ValueOrContainer, VersionVector};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
@@ -25,9 +26,10 @@ pub const MAX_MAP_NAME: usize = 125;
 /// and are read as before.
 const MAGIC: &[u8; 8] = b"MYCMAP01";
 const FRAME_HEADER: usize = 8;
-/// Compact a journal once this many bytes have been appended since the last
-/// compaction, so appends stay cheap without letting the file grow forever.
+/// Compact a journal once this many bytes or frames have accumulated past the
+/// base frame, so appends stay cheap without letting files grow forever.
 const COMPACT_AFTER: u64 = 32 * 1024 * 1024;
+const COMPACT_FRAMES: usize = 4_096;
 
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() {
@@ -54,6 +56,9 @@ struct Inner {
     dirty: HashSet<String>,
     /// Updates made locally or imported since the last flush, ready to append.
     pending: HashMap<String, Vec<Vec<u8>>>,
+    /// The latest local value (or deletion) of each key changed since the last
+    /// flush, so they can be re-applied if another process compacts the map.
+    changes: HashMap<String, HashMap<String, Option<Vec<u8>>>>,
     /// Identity of each map's file as last read or written, so another
     /// process's write is noticed and merged in before reading or writing.
     files: HashMap<String, FileState>,
@@ -68,8 +73,10 @@ struct FileState {
     log: bool,
     /// Bytes of a journal already imported into memory.
     end: u64,
-    /// Bytes appended since the map was last compacted.
+    /// Bytes appended past the base frame since the map was last compacted.
     grown: u64,
+    /// Total journal frames currently in the file.
+    frames: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -195,6 +202,7 @@ impl Maps {
                 docs: HashMap::new(),
                 dirty: HashSet::new(),
                 pending: HashMap::new(),
+                changes: HashMap::new(),
                 files: HashMap::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
@@ -204,10 +212,11 @@ impl Maps {
         }
     }
 
-    /// Load every snapshot under `dir`; later flushes write there. Any
-    /// number of processes may open the same `dir`: operations take a file
+    /// Open `dir` for lazy map access: snapshots and journals are memory-mapped
+    /// and imported on first access to each map rather than eagerly on startup.
+    /// Any number of processes may open the same `dir`: operations take a file
     /// lock, merge whatever another process wrote since the last look, and
-    /// write their snapshot back whole.
+    /// append or compact under the lock.
     pub fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let lock_file = OpenOptions::new()
@@ -220,6 +229,7 @@ impl Maps {
                 docs: HashMap::new(),
                 dirty: HashSet::new(),
                 pending: HashMap::new(),
+                changes: HashMap::new(),
                 files: HashMap::new(),
                 peer: crate::raft::random_u64() >> 1,
             }),
@@ -229,67 +239,17 @@ impl Maps {
         };
         {
             let _disk = maps.disk()?;
-            let mut g = maps.lock();
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
-                    continue;
-                };
-                if file.ends_with(".tmp") {
+                if path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .is_some_and(|file| file.ends_with(".tmp"))
+                {
                     // A temp left by a dead writer; the lock is held, so no
                     // live writer owns it.
                     let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                if !entry.file_type()?.is_file() {
-                    continue;
-                }
-                let Some(name) = unhex(file).and_then(|b| String::from_utf8(b).ok()) else {
-                    continue;
-                };
-                let bytes = std::fs::read(&path)?;
-                if bytes.starts_with(MAGIC) {
-                    let (blobs, end) = frames(&bytes, MAGIC.len());
-                    {
-                        let doc = g.doc(&name)?;
-                        for blob in blobs {
-                            doc.import(blob)?;
-                        }
-                    }
-                    // Cut a torn tail from a crash so the next append is clean.
-                    if end < bytes.len() {
-                        let f = OpenOptions::new().write(true).open(&path)?;
-                        f.set_len(end as u64)?;
-                        f.sync_all()?;
-                    }
-                    if let Some(stamp) = stamp_of(&path) {
-                        g.files.insert(
-                            name,
-                            FileState {
-                                stamp,
-                                log: true,
-                                end: end as u64,
-                                grown: 0,
-                            },
-                        );
-                    }
-                } else {
-                    {
-                        let doc = g.doc(&name)?;
-                        doc.import(&bytes)?;
-                    }
-                    if let Some(stamp) = stamp_of(&path) {
-                        g.files.insert(
-                            name,
-                            FileState {
-                                stamp,
-                                log: false,
-                                end: 0,
-                                grown: 0,
-                            },
-                        );
-                    }
                 }
             }
         }
@@ -317,7 +277,7 @@ impl Maps {
             return Ok(());
         };
         let path = dir.join(hex(name.as_bytes()));
-        let Some(stamp) = stamp_of(&path) else {
+        let Some(mut stamp) = stamp_of(&path) else {
             g.files.remove(name);
             return Ok(());
         };
@@ -325,18 +285,20 @@ impl Maps {
         if prev.is_some_and(|f| f.stamp == stamp) {
             return Ok(());
         }
-        let bytes = std::fs::read(&path)?;
-        if bytes.starts_with(MAGIC) {
-            // An append keeps the inode and only grows the file: read the new
-            // tail instead of replaying the whole journal.
-            let (from, grown) = match prev {
-                Some(f) if f.log && f.end <= bytes.len() as u64 && same_file(f.stamp, stamp) => (
-                    f.end as usize,
-                    f.grown + (bytes.len() as u64).saturating_sub(f.end),
-                ),
-                _ => (MAGIC.len(), 0),
-            };
-            let (blobs, end) = frames(&bytes, from);
+        // An append keeps the inode and only grows the file: seek straight to
+        // `prev.end` and read only the new tail instead of reading the whole map.
+        if let Some(prev) =
+            prev.filter(|f| f.log && f.end <= stamp.len && same_file(f.stamp, stamp))
+        {
+            let tail_len = (stamp.len - prev.end) as usize;
+            let mut tail = Vec::with_capacity(tail_len);
+            if tail_len > 0 {
+                let mut f = File::open(&path)?;
+                f.seek(std::io::SeekFrom::Start(prev.end))?;
+                f.read_to_end(&mut tail)?;
+            }
+            let (blobs, tail_end) = frames(&tail, 0);
+            let added_frames = blobs.len();
             {
                 let doc = g.doc(name)?;
                 for blob in blobs {
@@ -348,25 +310,82 @@ impl Maps {
                 FileState {
                     stamp,
                     log: true,
-                    end: end as u64,
-                    grown,
+                    end: prev.end + tail_end as u64,
+                    grown: prev.grown + tail_end as u64,
+                    frames: prev.frames + added_frames,
                 },
             );
-        } else {
-            {
-                let doc = g.doc(name)?;
-                doc.import(&bytes)?;
-            }
-            g.files.insert(
-                name.to_string(),
-                FileState {
-                    stamp,
-                    log: false,
-                    end: 0,
-                    grown: 0,
-                },
-            );
+            return Ok(());
         }
+        // First load, or the file was replaced rather than appended to (another
+        // process compacted or rewrote it). Memory-map under the disk lock so
+        // large journals scan straight from page cache with no extra full-file
+        // heap copy, and drop the mapping before any torn-tail truncation.
+        let fresh = LoroDoc::new();
+        fresh.set_peer_id(g.peer)?;
+        let (log, end, grown, frame_count, torn) = {
+            let mapped = MappedFile::open(&path)?;
+            if mapped.starts_with(MAGIC) {
+                let (blobs, end) = frames(&mapped, MAGIC.len());
+                let first_end =
+                    MAGIC.len() + blobs.first().map_or(0, |first| FRAME_HEADER + first.len());
+                let frame_count = blobs.len();
+                for blob in blobs {
+                    fresh.import(blob)?;
+                }
+                let grown = if frame_count > 1 {
+                    end.saturating_sub(first_end) as u64
+                } else {
+                    0
+                };
+                (true, end as u64, grown, frame_count, end < mapped.len())
+            } else {
+                fresh.import(&mapped)?;
+                (false, 0, stamp.len, 1, false)
+            }
+        };
+        if torn {
+            // Cut a torn tail from a crash so the next append is clean.
+            let f = OpenOptions::new().write(true).open(&path)?;
+            f.set_len(end)?;
+            f.sync_all()?;
+            if let Some(updated) = stamp_of(&path) {
+                stamp = updated;
+            }
+        }
+        let changes = g.changes.get(name).cloned().unwrap_or_default();
+        let before = fresh.oplog_vv();
+        for (key, value) in &changes {
+            match value {
+                Some(value) => {
+                    fresh
+                        .get_map("m")
+                        .insert(key.as_str(), LoroValue::from(value.clone()))?;
+                }
+                None => {
+                    fresh.get_map("m").delete(key.as_str())?;
+                }
+            }
+        }
+        fresh.commit();
+        let update = fresh.export(ExportMode::updates(&before))?;
+        g.docs.insert(name.to_string(), fresh);
+        if changes.is_empty() {
+            g.pending.remove(name);
+        } else {
+            g.pending.insert(name.to_string(), vec![update]);
+            g.dirty.insert(name.to_string());
+        }
+        g.files.insert(
+            name.to_string(),
+            FileState {
+                stamp,
+                log,
+                end,
+                grown,
+                frames: frame_count,
+            },
+        );
         Ok(())
     }
 
@@ -390,17 +409,28 @@ impl Maps {
     }
 
     /// Returns the update to push to peers.
-    fn edit(&self, name: &str, f: impl FnOnce(&LoroMap) -> LoroResult<()>) -> Result<Vec<u8>> {
+    fn edit(
+        &self,
+        name: &str,
+        f: impl FnOnce(&LoroMap, &mut Vec<(String, Option<Vec<u8>>)>) -> LoroResult<()>,
+    ) -> Result<Vec<u8>> {
         let _disk = self.disk()?;
         let mut g = self.lock();
         self.refresh(&mut g, name)?;
+        let mut changed = Vec::new();
         let update = {
             let doc = g.doc(name)?;
             let before = doc.oplog_vv();
-            f(&doc.get_map("m"))?;
+            f(&doc.get_map("m"), &mut changed)?;
             doc.commit();
             doc.export(ExportMode::updates(&before))?
         };
+        if !changed.is_empty() {
+            let entry = g.changes.entry(name.to_string()).or_default();
+            for (key, value) in changed {
+                entry.insert(key, value);
+            }
+        }
         g.dirty.insert(name.to_string());
         g.pending
             .entry(name.to_string())
@@ -410,18 +440,28 @@ impl Maps {
     }
 
     pub fn set(&self, name: &str, key: &str, val: Vec<u8>) -> Result<Vec<u8>> {
-        self.edit(name, |m| m.insert(key, LoroValue::from(val)))
+        let record = val.clone();
+        self.edit(name, move |m, changed| {
+            m.insert(key, LoroValue::from(val))?;
+            changed.push((key.to_string(), Some(record)));
+            Ok(())
+        })
     }
 
     pub fn remove(&self, name: &str, key: &str) -> Result<Vec<u8>> {
-        self.edit(name, |m| m.delete(key))
+        self.edit(name, |m, changed| {
+            m.delete(key)?;
+            changed.push((key.to_string(), None));
+            Ok(())
+        })
     }
 
     /// Deletes every key in one edit, so peers and disk see one update.
     pub fn remove_many(&self, name: &str, keys: &[String]) -> Result<Vec<u8>> {
-        self.edit(name, |m| {
+        self.edit(name, |m, changed| {
             for key in keys {
                 m.delete(key)?;
+                changed.push((key.clone(), None));
             }
             Ok(())
         })
@@ -444,6 +484,7 @@ impl Maps {
         g.docs.insert(name.to_string(), fresh);
         g.dirty.remove(name);
         g.pending.remove(name);
+        g.changes.remove(name);
         if let Some(dir) = &self.dir {
             let file = hex(name.as_bytes());
             let mut bytes = MAGIC.to_vec();
@@ -457,6 +498,7 @@ impl Maps {
                         log: true,
                         end: bytes.len() as u64,
                         grown: 0,
+                        frames: 1,
                     },
                 );
             }
@@ -464,11 +506,35 @@ impl Maps {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn is_loaded(&self, name: &str) -> bool {
+        self.lock().docs.contains_key(name)
+    }
+
     pub fn get(&self, name: &str, key: &str) -> Option<Vec<u8>> {
         let _disk = self.disk().ok()?;
         let mut g = self.lock();
         self.refresh(&mut g, name).ok()?;
         value(g.docs.get(name)?.get_map("m").get(key)?)
+    }
+
+    /// Keys with a live binary value in `name`, sorted, without cloning values.
+    pub fn keys(&self, name: &str) -> Vec<String> {
+        let Ok(_disk) = self.disk() else {
+            return Vec::new();
+        };
+        let mut g = self.lock();
+        let _ = self.refresh(&mut g, name);
+        let mut out = Vec::new();
+        if let Some(doc) = g.docs.get(name) {
+            doc.get_map("m").for_each(|k, v| {
+                if matches!(v, ValueOrContainer::Value(LoroValue::Binary(_))) {
+                    out.push(k.to_string());
+                }
+            });
+        }
+        out.sort();
+        out
     }
 
     pub fn entries(&self, name: &str) -> Vec<(String, Vec<u8>)> {
@@ -496,7 +562,7 @@ impl Maps {
         let _disk = self.disk()?;
         let mut g = self.lock();
         self.refresh(&mut g, name)?;
-        let changed = {
+        let (changed, after) = {
             let doc = g.doc(name)?;
             let before = values(doc);
             doc.import(update)?;
@@ -509,9 +575,13 @@ impl Maps {
                 .collect();
             keys.sort();
             keys.dedup();
-            keys
+            (keys, after)
         };
         if !changed.is_empty() {
+            let entry = g.changes.entry(name.to_string()).or_default();
+            for key in &changed {
+                entry.insert(key.clone(), after.get(key).cloned());
+            }
             g.dirty.insert(name.to_string());
             g.pending
                 .entry(name.to_string())
@@ -643,16 +713,21 @@ impl Maps {
                     }
                 }
             }
+            let added_frames = updates.len();
             let result = match bad {
                 Some(e) => Err(std::io::Error::other(e.to_string())),
-                None => write_updates(dir, &name, &path, state, &appended),
+                None => write_updates(dir, &name, &path, state, &appended, added_frames),
             };
             match result {
                 Ok(new_state) => {
-                    if new_state.log && new_state.grown >= COMPACT_AFTER {
+                    if new_state.log
+                        && (new_state.grown >= COMPACT_AFTER || new_state.frames >= COMPACT_FRAMES)
+                    {
                         compact.push(name.clone());
                     }
-                    self.lock().files.insert(name, new_state);
+                    let mut g = self.lock();
+                    g.changes.remove(&name);
+                    g.files.insert(name, new_state);
                 }
                 Err(e) => {
                     let mut g = self.lock();
@@ -673,13 +748,15 @@ impl Maps {
 
 /// Append `appended` frames to one map's file, converting a legacy whole
 /// snapshot or creating a new journal atomically. Caller holds the map disk
-/// lock; the legacy conversion rereads the file while no writer can change it.
+/// lock; the legacy conversion memory-maps the old file while no writer can
+/// change it.
 fn write_updates(
     dir: &Path,
     name: &str,
     path: &Path,
     state: Option<FileState>,
     appended: &[u8],
+    added_frames: usize,
 ) -> std::io::Result<FileState> {
     let file = hex(name.as_bytes());
     let read_stamp =
@@ -701,24 +778,29 @@ fn write_updates(
                 log: true,
                 end,
                 grown: prev.grown + appended.len() as u64,
+                frames: prev.frames + added_frames,
             })
         }
         Some(_) => {
             // Legacy snapshot: keep its bytes as the first frame, then our
             // updates. Written atomically so a crash keeps the old file.
-            let old = std::fs::read(path)?;
-            let mut bytes =
-                Vec::with_capacity(MAGIC.len() + FRAME_HEADER + old.len() + appended.len());
-            bytes.extend_from_slice(MAGIC);
-            let first = frame(&old).map_err(|e| std::io::Error::other(e.to_string()))?;
-            bytes.extend_from_slice(&first);
-            bytes.extend_from_slice(appended);
+            let bytes = {
+                let old = MappedFile::open(path)?;
+                let mut bytes =
+                    Vec::with_capacity(MAGIC.len() + FRAME_HEADER + old.len() + appended.len());
+                bytes.extend_from_slice(MAGIC);
+                let first = frame(&old).map_err(|e| std::io::Error::other(e.to_string()))?;
+                bytes.extend_from_slice(&first);
+                bytes.extend_from_slice(appended);
+                bytes
+            };
             write_atomic(dir, &file, &bytes)?;
             Ok(FileState {
                 stamp: read_stamp(path)?,
                 log: true,
                 end: bytes.len() as u64,
                 grown: appended.len() as u64,
+                frames: 1 + added_frames,
             })
         }
         None => {
@@ -730,7 +812,12 @@ fn write_updates(
                 stamp: read_stamp(path)?,
                 log: true,
                 end: bytes.len() as u64,
-                grown: appended.len() as u64,
+                grown: if added_frames > 1 {
+                    appended.len() as u64
+                } else {
+                    0
+                },
+                frames: added_frames,
             })
         }
     }
@@ -1002,6 +1089,105 @@ mod tests {
         let m = Maps::open(dir.clone()).unwrap();
         assert_eq!(m.get("m", "k"), Some(b"1".to_vec()));
         assert_eq!(m.get("m", "k2"), Some(b"2".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn another_processes_compaction_keeps_pending_local_changes_loadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-rebase-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Maps::open(dir.clone()).unwrap();
+        let b = Maps::open(dir.clone()).unwrap();
+        a.set("m", "base", b"0".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        assert_eq!(b.get("m", "base"), Some(b"0".to_vec()));
+
+        // Both write from the same on-disk state before seeing each other.
+        a.set("m", "from-a", b"a".to_vec()).unwrap();
+        b.set("m", "from-b", b"b".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        a.compact("m").unwrap();
+
+        // b's update was based on history the compacted snapshot trimmed.
+        // Its next write must rebase rather than corrupt the journal.
+        b.set("m", "from-b2", b"b2".to_vec()).unwrap();
+        assert!(b.flush().is_empty());
+
+        drop(a);
+        drop(b);
+        let c = Maps::open(dir.clone()).unwrap();
+        assert_eq!(c.get("m", "base"), Some(b"0".to_vec()));
+        assert_eq!(c.get("m", "from-a"), Some(b"a".to_vec()));
+        assert_eq!(c.get("m", "from-b"), Some(b"b".to_vec()));
+        assert_eq!(c.get("m", "from-b2"), Some(b"b2".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_loads_maps_lazily_and_keys_returns_sorted_live_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-lazy-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Maps::open(dir.clone()).unwrap();
+        m.set("alpha", "z", b"1".to_vec()).unwrap();
+        m.set("alpha", "a", b"2".to_vec()).unwrap();
+        m.set("alpha", "gone", b"3".to_vec()).unwrap();
+        m.remove("alpha", "gone").unwrap();
+        m.set("beta", "big", vec![9u8; 64 * 1024]).unwrap();
+        assert!(m.flush().is_empty());
+        drop(m);
+
+        let m = Maps::open(dir.clone()).unwrap();
+        assert!(!m.is_loaded("alpha"), "open must not eagerly import alpha");
+        assert!(!m.is_loaded("beta"), "open must not eagerly import beta");
+
+        assert_eq!(m.keys("alpha"), vec!["a".to_string(), "z".to_string()]);
+        assert!(m.is_loaded("alpha"));
+        assert!(!m.is_loaded("beta"), "reading alpha must not load beta");
+
+        assert_eq!(m.get("beta", "big"), Some(vec![9u8; 64 * 1024]));
+        assert!(m.is_loaded("beta"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_count_is_tracked_and_compacts_at_threshold() {
+        let dir = std::env::temp_dir().join(format!(
+            "mycelium-maps-frames-{}-{}",
+            std::process::id(),
+            crate::raft::random_u64()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Maps::open(dir.clone()).unwrap();
+        let b = Maps::open(dir.clone()).unwrap();
+        a.set("m", "k1", b"v1".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        assert_eq!(a.lock().files["m"].frames, 1);
+        // Load on b, then append on a and verify b reads only the tail and updates frame count.
+        assert_eq!(b.get("m", "k1"), Some(b"v1".to_vec()));
+        a.set("m", "k2", b"v2".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        assert_eq!(a.lock().files["m"].frames, 2);
+        assert_eq!(b.get("m", "k2"), Some(b"v2".to_vec()));
+        assert_eq!(b.lock().files["m"].frames, 2);
+
+        // Push frame counter to the threshold edge and flush one more update -> auto-compacts to 1 frame.
+        a.lock().files.get_mut("m").unwrap().frames = COMPACT_FRAMES - 1;
+        a.set("m", "k3", b"v3".to_vec()).unwrap();
+        assert!(a.flush().is_empty());
+        assert_eq!(
+            a.lock().files["m"].frames,
+            1,
+            "reaching COMPACT_FRAMES must compact the journal to a single frame"
+        );
+        assert_eq!(b.keys("m"), vec!["k1", "k2", "k3"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
