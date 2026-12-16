@@ -52,12 +52,23 @@ impl Tailnet {
             port,
         )
         .ok_or("tailscale reports no address for this machine")?;
-        let id = v["CurrentTailnet"]["StableID"]
+        // Prefer MagicDNSSuffix over StableID so embedded tsnet clients
+        // (e.g. Android/iOS where TailscaleStatus exposes MagicDNSSuffix
+        // without the tailscale CLI) derive the exact same cluster secret
+        // automatically with zero manual configuration.
+        let id = v["CurrentTailnet"]["MagicDNSSuffix"]
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| v["MagicDNSSuffix"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                v["CurrentTailnet"]["StableID"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("tailnet")
-            .to_string();
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         let mut peers: Vec<SocketAddr> = v
             .get("Peer")
             .and_then(|p| p.as_object())
@@ -75,18 +86,7 @@ impl Tailnet {
     /// A Mycelium cluster secret (32 hex bytes) shared by every machine on
     /// the same tailnet, namespaced to one app.
     pub fn secret(&self, app: &str) -> String {
-        let mut ctx = Context::new(&SHA256);
-        ctx.update(b"mycelium-tailnet-v1\0");
-        ctx.update(app.as_bytes());
-        ctx.update(b"\0");
-        ctx.update(self.id.as_bytes());
-        let digest = ctx.finish();
-        let mut out = String::from("mycelium-");
-        for byte in digest.as_ref() {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "{byte:02x}");
-        }
-        out
+        tailnet_secret(app, &self.id)
     }
 
     /// Join an existing node on this tailnet, or become the node if there is
@@ -185,6 +185,25 @@ fn tailnet_peer(p: &serde_json::Value, port: u16) -> Option<Peer> {
     Some(Peer::verified(SocketAddr::new(ip, port), name))
 }
 
+/// Derive the deterministic cluster secret shared by every node of `app` on
+/// the tailnet identified by `tailnet_id` (typically `MagicDNSSuffix`, e.g.
+/// `my-tailnet.ts.net`).
+pub fn tailnet_secret(app: &str, tailnet_id: &str) -> String {
+    let norm = tailnet_id.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(b"mycelium-tailnet-v1\0");
+    ctx.update(app.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(norm.as_bytes());
+    let digest = ctx.finish();
+    let mut out = String::from("mycelium-");
+    for byte in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// This machine on the tailnet: its address on `port`, and the name its
 /// `tailscale cert` certificate carries.
 pub fn tailnet_self(port: u16) -> Result<Peer> {
@@ -237,14 +256,15 @@ mod tests {
                 "100.64.0.3:7777".parse().unwrap()
             ]
         );
-        assert_eq!(t.id, "T123abc");
+        assert_eq!(t.id, "fox.ts.net");
+        assert_eq!(t.secret("shroom"), tailnet_secret("shroom", "fox.ts.net."));
         assert!(t.secret("shroom").starts_with("mycelium-"));
         assert_eq!(t.secret("shroom").len(), 9 + 64);
         assert_eq!(t.secret("shroom"), t.secret("shroom"));
         assert_ne!(t.secret("shroom"), t.secret("other"));
         assert_ne!(
             t.secret("shroom"),
-            Tailnet::from_status_json(&STATUS.replace("T123abc", "Tother"), 7777,)
+            Tailnet::from_status_json(&STATUS.replace("fox.ts.net", "other.ts.net"), 7777,)
                 .unwrap()
                 .secret("shroom")
         );

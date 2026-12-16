@@ -54,6 +54,7 @@ mod maps;
 mod mesh;
 mod mmap;
 mod node;
+mod pairing;
 mod presence;
 mod raft;
 mod secrets;
@@ -61,20 +62,24 @@ mod tailnet;
 mod transport;
 mod wal;
 
-pub use app::App;
+pub use app::{App, app_port};
 pub use channel::ChannelEvent;
 pub use docs::{DocChange, TextDelta, TextOp};
 pub use identity::{
-    cert_device_id, colour_for, Device, DeviceKey, DeviceKind, IdentityEvent, IdentityRegistry,
-    IdentitySource, PeerIdentity, TailnetIdentitySource, TailscaledWhois, User, UserId,
-    WhoisClient, WhoisRecord,
+    Device, DeviceKey, DeviceKind, IdentityEvent, IdentityRegistry, IdentitySource, PeerIdentity,
+    TailnetIdentitySource, TailscaledWhois, User, UserId, WhoisClient, WhoisRecord, cert_device_id,
+    colour_for,
 };
 pub use maps::MAX_MAP_NAME;
 pub use mesh::{DeviceId, Route};
+pub use pairing::{
+    PAIRING_TTL, PairingGrant, accept_pairing, generate_pairing_code, local_pairing_grant,
+    normalize_code, pairing_port, request_pairing,
+};
 pub use presence::{Activity, Cursor, Here, Presence};
 pub use secrets::{Reader, SecretBytes, Secrets};
-pub use tailnet::{tailnet_peers, tailnet_self};
-pub use transport::{new_secret, Error, Result};
+pub use tailnet::{tailnet_peers, tailnet_secret, tailnet_self};
+pub use transport::{Error, Result, new_secret};
 
 use bincode::config::standard;
 use bytes::Bytes;
@@ -83,17 +88,17 @@ use docs::Docs;
 use mesh::{Mesh, MeshHandler, MeshSubscription, PeerEntry, PeerInfo, RelayMode};
 use node::Shared;
 use quinn::{Connection, RecvStream, SendStream};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use transport::{parts, Blobs};
+use transport::{Blobs, parts};
 
 const FP_LEN: usize = 8;
 
@@ -118,6 +123,16 @@ impl Peer {
     /// cluster that shares a secret (`Node::with_secret`).
     pub fn new(addr: SocketAddr) -> Self {
         Self { addr, name: None }
+    }
+
+    /// A cluster-secret node reached through a local UDP relay at `relay_addr`
+    /// (for example an embedded userspace Tailscale UDP bridge), whose TLS
+    /// certificate is minted for `target_ip`.
+    pub fn relayed(relay_addr: SocketAddr, target_ip: std::net::IpAddr) -> Self {
+        Self {
+            addr: relay_addr,
+            name: Some(target_ip.to_string()),
+        }
     }
 
     /// Verified against the system trust store under `name`.
@@ -2368,7 +2383,10 @@ impl Client {
             if self.tls.is_some() {
                 return Err("Client::with_secret or Client::with_tls, not both".into());
             }
-            if let Some((a, _)) = self.targets.iter().find(|(_, n)| n.is_some()) {
+            if let Some((a, _)) = self.targets.iter().find(|(_, n)| {
+                n.as_deref()
+                    .is_some_and(|s| s.parse::<std::net::IpAddr>().is_err())
+            }) {
                 return Err(format!("{a}: with a secret, nodes are addresses (Peer::new)").into());
             }
             let ca = transport::ClusterCa::from_secret(secret)?;
@@ -2398,13 +2416,17 @@ impl Client {
             let channels = ChannelHub::new(me_id.clone());
             let mesh = Mesh::new(me_id, me_addr, endpoint, peer_cfg, self.idle_timeout);
             let mut targets = Vec::with_capacity(self.targets.len());
-            for (addr, _) in &self.targets {
+            for (addr, name) in &self.targets {
+                let cert_ip = name
+                    .as_deref()
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                    .unwrap_or_else(|| addr.ip());
                 let peer_id = DeviceId::from_addr(*addr);
                 mesh.upsert_peer(
                     PeerInfo {
                         id: peer_id.clone(),
                         addr: *addr,
-                        server_name: transport::node_name(addr.ip()),
+                        server_name: transport::node_name(cert_ip),
                         is_member: true,
                     },
                     node_cfg.clone(),
@@ -2442,7 +2464,7 @@ impl Client {
         }
         let identity = match &self.tls {
             Some(_) if !verified => {
-                return Err("Client::with_tls needs verified addresses (Client::verified)".into())
+                return Err("Client::with_tls needs verified addresses (Client::verified)".into());
             }
             Some((cert, key)) => Some(transport::Identity::load(cert, key)?),
             None => None,
@@ -2741,7 +2763,7 @@ impl Node {
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         if let Ok(mut term) = signal(SignalKind::terminate()) {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}

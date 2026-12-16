@@ -43,7 +43,7 @@ impl App {
     /// that keep their own data directory.
     pub async fn open_in(name: &str, dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = dir.into();
-        let tailnet = Tailnet::discover(port_for(name))?;
+        let tailnet = Tailnet::discover(app_port(name))?;
         let (node, db) = tailnet.open(name, &dir).await?;
         Ok(Self {
             name: name.to_string(),
@@ -79,7 +79,7 @@ impl Deref for App {
 
 /// A stable port per app name, so every machine on the tailnet agrees
 /// without configuring one.
-fn port_for(name: &str) -> u16 {
+pub fn app_port(name: &str) -> u16 {
     let hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
     });
@@ -92,8 +92,8 @@ mod tests {
 
     #[test]
     fn app_names_map_to_stable_distinct_ports() {
-        assert_eq!(port_for("notes"), port_for("notes"));
-        assert_ne!(port_for("notes"), port_for("shroom"));
-        assert!((20000..40000).contains(&port_for("shroom")));
+        assert_eq!(app_port("notes"), app_port("notes"));
+        assert_ne!(app_port("notes"), app_port("shroom"));
+        assert!((20000..40000).contains(&app_port("shroom")));
     }
 }

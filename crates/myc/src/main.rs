@@ -7,6 +7,7 @@
 //!   myc tailnet <port>               # cluster with every tailnet machine
 //!   myc join    <addr>[=name]...     # attach (fails over) and use
 //!   myc status  <addr>[=name]        # role, term, commit, lag
+//!   myc accept  [app]                # show a 6-digit code to pair a phone/device
 //!   myc secret                       # a new cluster secret
 //!
 //! A peer is `addr` or `addr=name` (verified against a certificate name).
@@ -137,6 +138,20 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 .connect()
                 .await?)
             .await?
+        }
+        Some("accept") => {
+            let app = arg(2, "shroom");
+            let (bind, grant) = mycelium::local_pairing_grant(&app, secret())?;
+            let code = mycelium::generate_pairing_code();
+            let spaced = format!("{} {}", &code[..3], &code[3..]);
+            println!("Pairing code for {app}:  {spaced}");
+            println!(
+                "Listening on {bind} (expires in {}s)",
+                mycelium::PAIRING_TTL.as_secs()
+            );
+            println!("Enter this code on your phone to copy the cluster key.");
+            let who = mycelium::accept_pairing(bind, &code, grant, mycelium::PAIRING_TTL).await?;
+            println!("Paired with {who}! Cluster key transferred.");
         }
         Some("secret") => println!("{}", mycelium::new_secret()),
         _ => run(Mycelium::local()).await?,
